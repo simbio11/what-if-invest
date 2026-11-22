@@ -31,7 +31,7 @@ class LocalFileProvider:
         self.local_dir = local_dir
 
     def _symbol_dir(self, symbol: str) -> Path:
-        return self.local_dir / safe_symbol(symbol)
+        return self.local_dir / safe_symbol(symbol.strip().upper())
 
     def _manifest_path(self, symbol: str) -> Path:
         return self._symbol_dir(symbol) / "manifest.json"
@@ -107,12 +107,25 @@ class LocalFileProvider:
             unit = "ms" if median_val > 1e11 else "s"
             parsed_ts = pd.to_datetime(df["raw_time"], unit=unit, utc=True, errors="coerce")
         else:
-            parsed_ts = pd.to_datetime(df["raw_time"], errors="coerce")
-            if parsed_ts.isna().any():
+            try:
+                parsed_ts = pd.to_datetime(df["raw_time"], errors="coerce")
+                if not pd.api.types.is_datetime64_any_dtype(parsed_ts):
+                    parsed_ts = pd.to_datetime(df["raw_time"], utc=True, errors="coerce")
+            except (ValueError, TypeError):
+                try:
+                    parsed_ts = pd.to_datetime(df["raw_time"], utc=True, errors="coerce")
+                except (ValueError, TypeError) as exc:
+                    raise LocalFileValidationError("날짜/시간 컬럼을 파싱할 수 없는 행이 있습니다.") from exc
+
+            if not pd.api.types.is_datetime64_any_dtype(parsed_ts) or parsed_ts.isna().any():
                 raise LocalFileValidationError("날짜/시간 컬럼을 파싱할 수 없는 행이 있습니다.")
+
             if parsed_ts.dt.tz is None:
-                parsed_ts = parsed_ts.dt.tz_localize(timezone, nonexistent="shift_forward", ambiguous="NaT")
-                parsed_ts = parsed_ts.ffill().dt.tz_convert("UTC")
+                try:
+                    parsed_ts = parsed_ts.dt.tz_localize(timezone, nonexistent="shift_forward", ambiguous="infer")
+                except Exception:
+                    parsed_ts = parsed_ts.dt.tz_localize(timezone, nonexistent="shift_forward", ambiguous=True)
+                parsed_ts = parsed_ts.dt.tz_convert("UTC")
             else:
                 parsed_ts = parsed_ts.dt.tz_convert("UTC")
 
