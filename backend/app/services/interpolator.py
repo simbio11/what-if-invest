@@ -119,6 +119,9 @@ def interpolate_daily_bar(
     for i in range(1, 6):
         bars[i]["open"] = bars[i - 1]["close"]
     for b in bars:
+        b["open"] = _clamp(b["open"], l, h)
+        b["close"] = _clamp(b["close"], l, h)
+    for b in bars:
         b["high"] = max(b["high"], b["open"], b["close"])
         b["low"] = min(b["low"], b["open"], b["close"])
     bars[high_slot]["high"] = h
@@ -137,8 +140,15 @@ def interpolate_daily_df(
 ) -> pd.DataFrame:
     if daily_df is None or daily_df.empty:
         return pd.DataFrame(columns=["time", "date", "open", "high", "low", "close", "volume", "source"])
+    ordered_df = daily_df.copy()
+    ordered_df["date"] = ordered_df["date"].astype(str)
+    ordered_df = (
+        ordered_df.drop_duplicates(subset=["date"], keep="last")
+        .sort_values("date", ascending=True)
+        .reset_index(drop=True)
+    )
     rows: list[dict] = []
-    for row in daily_df.itertuples(index=False):
+    for row in ordered_df.itertuples(index=False):
         bar_list = interpolate_daily_bar(
             symbol=symbol,
             date_str=str(row.date),

@@ -64,3 +64,44 @@ def test_interpolate_daily_df_builds_sorted_dataframe():
     assert len(out) == 12
     assert list(out["source"].unique()) == ["interpolated"]
     assert out["time"].is_monotonic_increasing
+
+
+def test_interpolate_daily_df_sorts_and_deduplicates_dates():
+    daily = pd.DataFrame(
+        {
+            "date": ["2024-01-03", "2024-01-02", "2024-01-02"],
+            "open": [103.0, 90.0, 100.0],
+            "high": [107.0, 95.0, 105.0],
+            "low": [101.0, 88.0, 98.0],
+            "close": [102.0, 92.0, 103.0],
+            "volume": [1200.0, 500.0, 1000.0],
+        }
+    )
+    out = interpolate_daily_df("^GSPC", daily, "America/New_York")
+    assert len(out) == 12
+    assert out["time"].is_monotonic_increasing
+    assert out["time"].is_unique
+    assert out["date"].tolist() == ["2024-01-02"] * 6 + ["2024-01-03"] * 6
+    assert out.iloc[0]["open"] == pytest.approx(100.0)
+    assert out.iloc[5]["close"] == pytest.approx(103.0)
+
+
+@pytest.mark.parametrize(
+    "o,h,l,c",
+    [
+        (0.0001002345, 0.0001004567, 0.0001001234, 0.0001003456),
+        (1.0000002, 1.0000004, 1.0000001, 1.0000003),
+    ],
+)
+def test_interpolator_preserves_invariants_for_sub_1e6_precision_prices(o, h, l, c):
+    bars = interpolate_daily_bar("^GSPC", "2024-01-02", o, h, l, c, 1000.0, "America/New_York")
+    assert len(bars) == 6
+    assert bars[0]["open"] == o
+    assert bars[-1]["close"] == c
+    assert max(b["high"] for b in bars) == h
+    assert min(b["low"] for b in bars) == l
+    for i, b in enumerate(bars):
+        assert l <= b["low"] <= min(b["open"], b["close"]) <= max(b["open"], b["close"]) <= b["high"] <= h
+        if i > 0:
+            assert b["time"] > bars[i - 1]["time"]
+            assert b["open"] == bars[i - 1]["close"]
