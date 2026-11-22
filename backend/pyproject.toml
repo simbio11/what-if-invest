@@ -1,0 +1,26 @@
+[project]
+name = "what-if-invest-backend"
+version = "0.1.0"
+description = "Historical chart time-machine & market data backend"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pandas>=2.2.0",
+    "pyarrow>=18.0.0",
+    "yfinance>=0.2.50",
+    "httpx>=0.28.0",
+    "python-multipart>=0.0.12",
+    "tzdata>=2024.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
