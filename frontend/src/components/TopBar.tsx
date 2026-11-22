@@ -13,10 +13,14 @@ interface TopBarProps {
   referenceClose: number | null;
   timeframe: Timeframe;
   chartMode: 'candlestick' | 'line';
+  simulatorOpen?: boolean;
+  hasSimulation?: boolean;
   onSelectSymbol: (symbol: string) => void;
   onChangeTimeframe: (tf: Timeframe) => void;
   onChangeChartMode: (mode: 'candlestick' | 'line') => void;
   onOpenUpload: () => void;
+  onToggleSimulator?: () => void;
+  onOpenEnding?: () => void;
 }
 
 const WEEKDAYS_KO = ['일', '월', '화', '수', '목', '금', '토'];
@@ -81,10 +85,14 @@ export const TopBar: React.FC<TopBarProps> = ({
   referenceClose,
   timeframe,
   chartMode,
+  simulatorOpen = false,
+  hasSimulation = false,
   onSelectSymbol,
   onChangeTimeframe,
   onChangeChartMode,
   onOpenUpload,
+  onToggleSimulator,
+  onOpenEnding,
 }) => {
   const [tickerInput, setTickerInput] = useState('');
 
@@ -232,6 +240,28 @@ export const TopBar: React.FC<TopBarProps> = ({
           </svg>
           CSV
         </button>
+
+        {hasSimulation && onOpenEnding && (
+          <button
+            type="button"
+            className="btn sm sim-ending-btn"
+            onClick={onOpenEnding}
+            title="시뮬레이션 결말 및 4종 전략 비교 보기"
+          >
+            🏆 결말
+          </button>
+        )}
+
+        {onToggleSimulator && (
+          <button
+            type="button"
+            className={`btn ${simulatorOpen ? 'primary' : ''}`}
+            onClick={onToggleSimulator}
+            title="포트폴리오 & 투자 전략 시뮬레이터 패널 열기/닫기"
+          >
+            시뮬레이터
+          </button>
+        )}
       </div>
     </header>
   );

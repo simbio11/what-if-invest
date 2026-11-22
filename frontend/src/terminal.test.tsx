@@ -11,6 +11,7 @@ import {
   runAtomicSymbolLoad,
 } from './App';
 import { ReplayEngine } from './engine/replayEngine';
+import { EndingModal } from './components/EndingModal';
 import { MainReplayChart, toCandlestickPoint, toLinePoint } from './components/MainReplayChart';
 import {
   OverviewMinimap,
@@ -18,9 +19,11 @@ import {
   parseMinimapClickTime,
 } from './components/OverviewMinimap';
 import { PlaybackBar } from './components/PlaybackBar';
+import { SimulatorPanel } from './components/SimulatorPanel';
 import { TopBar, formatClock, formatClockWithWeekday, sourceLabel } from './components/TopBar';
 import { UploadModal } from './components/UploadModal';
-import type { DailyBar, OverviewResponse, SymbolInfo } from './api/client';
+import type { DailyBar, OverviewResponse, SimulateResponse, SymbolInfo } from './api/client';
+import { computeLiveHudSnapshot } from './engine/simulationSync';
 import type { ReplayBar } from './engine/types';
 
 const SAMPLE_SYMBOLS: SymbolInfo[] = [
@@ -544,5 +547,183 @@ describe('Trading terminal components SSR markup', () => {
     const appHtml = renderToStaticMarkup(<App />);
     expect(appHtml).toContain('terminal-shell');
     expect(appHtml).toContain('차트 로딩 중...');
+    expect(appHtml).toContain('시뮬레이터');
+  });
+
+  it('renders SimulatorPanel setup/hud views and EndingModal 4-strategy comparison dashboard', () => {
+    const sampleSim: SimulateResponse = {
+      currency: 'KRW',
+      effective_start_date: '2008-09-02',
+      effective_end_date: '2015-12-31',
+      notice: null,
+      allocations: [
+        { symbol: '^GSPC', name: 'S&P 500', weight: 0.6 },
+        { symbol: '^KS11', name: 'KOSPI', weight: 0.4 },
+      ],
+      selected: {
+        summary: {
+          strategy: 'dip_buy',
+          strategy_label: '고점 대비 하락 분할매수',
+          total_deposited: 98_000_000,
+          final_equity: 172_450_000,
+          final_cash: 4_120_000,
+          net_profit: 74_450_000,
+          total_return_pct: 75.97,
+          cagr_pct: 8.02,
+          max_drawdown_pct: -28.4,
+          buy_count: 34,
+          peak_date: '2015-07-20',
+          peak_equity: 178_100_000,
+          trough_date: '2009-03-09',
+          trough_drawdown_pct: -28.4,
+          win_vs_dca_pct: 5.5,
+        },
+        ending: {
+          grade: 'A',
+          title: '폭락장의 포식자',
+          subtitle: '원금 대비 1.76배를 기록했습니다.',
+          highlights: ['정기 적립식(DCA) 대비 +5.50%p 차이'],
+        },
+        timeline: [
+          {
+            date: '2008-09-02',
+            equity: 10_000_000,
+            deposited: 10_000_000,
+            cash: 4_000_000,
+            return_pct: 0,
+            drawdown_pct: 0,
+            holdings: [
+              { symbol: '^GSPC', shares: 5, price: 1200, value: 3_600_000, cost_basis: 3_600_000, return_pct: 0 },
+              { symbol: '^KS11', shares: 2, price: 1400, value: 2_400_000, cost_basis: 2_400_000, return_pct: 0 },
+            ],
+          },
+        ],
+        trades: [
+          {
+            date: '2008-09-02',
+            symbol: '^GSPC',
+            amount: 3_600_000,
+            price: 1200,
+            shares: 3000,
+            reason: 'dip_-10%',
+            reason_label: '고점 -10% 하락 분할매수',
+          },
+        ],
+      },
+      comparisons: [
+        {
+          rank: 1,
+          summary: {
+            strategy: 'dip_buy',
+            strategy_label: '고점 대비 하락 분할매수',
+            total_deposited: 98_000_000,
+            final_equity: 172_450_000,
+            final_cash: 4_120_000,
+            net_profit: 74_450_000,
+            total_return_pct: 75.97,
+            cagr_pct: 8.02,
+            max_drawdown_pct: -28.4,
+            buy_count: 34,
+            peak_date: '2015-07-20',
+            peak_equity: 178_100_000,
+            trough_date: '2009-03-09',
+            trough_drawdown_pct: -28.4,
+            win_vs_dca_pct: 5.5,
+          },
+          equity_curve: [
+            { date: '2008-09-02', equity: 10_000_000, deposited: 10_000_000 },
+            { date: '2015-12-31', equity: 172_450_000, deposited: 98_000_000 },
+          ],
+        },
+        {
+          rank: 2,
+          summary: {
+            strategy: 'dca',
+            strategy_label: '정기 적립식 (DCA)',
+            total_deposited: 98_000_000,
+            final_equity: 167_060_000,
+            final_cash: 0,
+            net_profit: 69_060_000,
+            total_return_pct: 70.47,
+            cagr_pct: 7.55,
+            max_drawdown_pct: -31.2,
+            buy_count: 88,
+            peak_date: '2015-07-20',
+            peak_equity: 171_000_000,
+            trough_date: '2009-03-09',
+            trough_drawdown_pct: -31.2,
+            win_vs_dca_pct: 0,
+          },
+          equity_curve: [
+            { date: '2008-09-02', equity: 10_000_000, deposited: 10_000_000 },
+            { date: '2015-12-31', equity: 167_060_000, deposited: 98_000_000 },
+          ],
+        },
+      ],
+    };
+
+    const setupHtml = renderToStaticMarkup(
+      <SimulatorPanel
+        open={true}
+        tab="setup"
+        symbols={SAMPLE_SYMBOLS}
+        activeSymbol="^GSPC"
+        startDate="2008-09-01"
+        endDate="2015-12-31"
+        minDate="1928-01-03"
+        maxDate="2026-11-20"
+        loading={false}
+        simulation={null}
+        liveHud={null}
+        onChangeTab={() => {}}
+        onRunSimulation={() => {}}
+        onSelectHoldingSymbol={() => {}}
+        onOpenEnding={() => {}}
+        onClearSimulation={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(setupHtml).toContain('포트폴리오 비중');
+    expect(setupHtml).toContain('시뮬레이션 리플레이 시작');
+    expect(setupHtml).toContain('하락 분할매수');
+    expect(setupHtml).toContain('이평선 가중 분할');
+
+    const liveHud = computeLiveHudSnapshot(sampleSim, '2008-09-02', '^GSPC', 1200);
+    const hudHtml = renderToStaticMarkup(
+      <SimulatorPanel
+        open={true}
+        tab="hud"
+        symbols={SAMPLE_SYMBOLS}
+        activeSymbol="^GSPC"
+        startDate="2008-09-02"
+        endDate="2015-12-31"
+        minDate="1928-01-03"
+        maxDate="2026-11-20"
+        loading={false}
+        simulation={sampleSim}
+        liveHud={liveHud}
+        onChangeTab={() => {}}
+        onRunSimulation={() => {}}
+        onSelectHoldingSymbol={() => {}}
+        onOpenEnding={() => {}}
+        onClearSimulation={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(hudHtml).toContain('보유 종목');
+    expect(hudHtml).toContain('고점 -10% 하락 분할매수');
+
+    const endingHtml = renderToStaticMarkup(
+      <EndingModal
+        simulation={sampleSim}
+        onReplayFromStart={() => {}}
+        onEditStrategy={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(endingHtml).toContain('폭락장의 포식자');
+    expect(endingHtml).toContain('4종 전략 자산 성장 곡선 비교');
+    expect(endingHtml).toContain('🏆 1위');
+    expect(endingHtml).toContain('내 선택');
   });
 });

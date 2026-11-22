@@ -55,6 +55,130 @@ export interface UploadResponse {
   to_date: string;
 }
 
+export type StrategyType = 'dca' | 'lump_sum' | 'dip_buy' | 'ma_weighted';
+export type FrequencyType = 'daily' | 'weekly' | 'monthly';
+export type CurrencyType = 'KRW' | 'USD';
+export type EndingGrade = 'S' | 'A' | 'B' | 'C' | 'D';
+
+export interface AllocationItem {
+  symbol: string;
+  weight: number;
+}
+
+export interface DipTier {
+  drop_pct: number;
+  buy_ratio: number;
+}
+
+export interface StrategyParams {
+  dip_tiers: DipTier[];
+  dip_cooldown_days: number;
+  ma_window: number;
+  ma_above_mult: number;
+  ma_below_mult: number;
+}
+
+export interface SimulateRequest {
+  allocations: AllocationItem[];
+  start_date: string;
+  end_date: string;
+  currency: CurrencyType;
+  initial_capital: number;
+  recurring_amount: number;
+  frequency: FrequencyType;
+  strategy: StrategyType;
+  strategy_params: StrategyParams;
+}
+
+export interface ResolvedAllocation {
+  symbol: string;
+  name: string;
+  weight: number;
+}
+
+export interface HoldingSnapshot {
+  symbol: string;
+  shares: number;
+  price: number;
+  value: number;
+  cost_basis: number;
+  return_pct: number;
+}
+
+export interface TimelinePoint {
+  date: string;
+  equity: number;
+  deposited: number;
+  cash: number;
+  return_pct: number;
+  drawdown_pct: number;
+  holdings: HoldingSnapshot[];
+}
+
+export interface TradeRecord {
+  date: string;
+  symbol: string;
+  amount: number;
+  price: number;
+  shares: number;
+  reason: string;
+  reason_label: string;
+}
+
+export interface SimulationSummary {
+  strategy: StrategyType;
+  strategy_label: string;
+  total_deposited: number;
+  final_equity: number;
+  final_cash: number;
+  net_profit: number;
+  total_return_pct: number;
+  cagr_pct: number;
+  max_drawdown_pct: number;
+  buy_count: number;
+  peak_date: string;
+  peak_equity: number;
+  trough_date: string;
+  trough_drawdown_pct: number;
+  win_vs_dca_pct: number;
+}
+
+export interface EndingCard {
+  grade: EndingGrade;
+  title: string;
+  subtitle: string;
+  highlights: string[];
+}
+
+export interface SelectedStrategyResult {
+  summary: SimulationSummary;
+  ending: EndingCard;
+  timeline: TimelinePoint[];
+  trades: TradeRecord[];
+}
+
+export interface EquityCurvePoint {
+  date: string;
+  equity: number;
+  deposited: number;
+}
+
+export interface StrategyComparisonItem {
+  rank: number;
+  summary: SimulationSummary;
+  equity_curve: EquityCurvePoint[];
+}
+
+export interface SimulateResponse {
+  currency: CurrencyType;
+  effective_start_date: string;
+  effective_end_date: string;
+  notice: string | null;
+  allocations: ResolvedAllocation[];
+  selected: SelectedStrategyResult;
+  comparisons: StrategyComparisonItem[];
+}
+
 /** Structured error thrown when a backend REST API call returns a non-2xx response. */
 export class ApiClientError extends Error {
   readonly code: string;
@@ -153,5 +277,14 @@ export const apiClient = {
       body: form,
     });
     return parseResponse<UploadResponse>(res);
+  },
+
+  async simulatePortfolio(req: SimulateRequest): Promise<SimulateResponse> {
+    const res = await fetch('/api/simulate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    });
+    return parseResponse<SimulateResponse>(res);
   },
 };

@@ -5,10 +5,13 @@ import {
   CrosshairMode,
   LineSeries,
   createChart,
+  createSeriesMarkers,
   type CandlestickData,
   type IChartApi,
   type ISeriesApi,
+  type ISeriesMarkersPluginApi,
   type LineData,
+  type SeriesMarker,
   type SeriesType,
   type UTCTimestamp,
 } from 'lightweight-charts';
@@ -24,6 +27,8 @@ export interface SetBarsOptions {
 export interface MainReplayChartHandle {
   setBars: (bars: ReplayBar[], options?: SetBarsOptions) => void;
   updateBar: (bar: ReplayBar) => void;
+  setMarkers: (markers: SeriesMarker<UTCTimestamp>[]) => void;
+  getBars: () => ReplayBar[];
   fitAllHistory: () => void;
   zoomToReplay: () => void;
 }
@@ -106,6 +111,8 @@ export const MainReplayChart = React.forwardRef<MainReplayChartHandle, MainRepla
     const containerRef = useRef<HTMLDivElement | null>(null);
     const chartRef = useRef<IChartApi | null>(null);
     const seriesRef = useRef<ActiveSeries | null>(null);
+    const markersPluginRef = useRef<ISeriesMarkersPluginApi<UTCTimestamp> | null>(null);
+    const markersRef = useRef<SeriesMarker<UTCTimestamp>[]>([]);
     const barsRef = useRef<ReplayBar[]>([]);
     const widthRef = useRef<number>(1200);
     const autoFollowRef = useRef(true);
@@ -179,6 +186,7 @@ export const MainReplayChart = React.forwardRef<MainReplayChartHandle, MainRepla
       return () => {
         resizeObs.disconnect();
         chart.timeScale().unsubscribeVisibleLogicalRangeChange(onLogicalRange);
+        markersPluginRef.current = null;
         chart.remove();
         chartRef.current = null;
         seriesRef.current = null;
@@ -189,6 +197,8 @@ export const MainReplayChart = React.forwardRef<MainReplayChartHandle, MainRepla
       const chart = chartRef.current;
       if (!chart) return;
       if (seriesRef.current) {
+        markersPluginRef.current?.detach();
+        markersPluginRef.current = null;
         chart.removeSeries(seriesRef.current.api as ISeriesApi<SeriesType>);
       }
       const nextSeries: ActiveSeries =
@@ -211,6 +221,10 @@ export const MainReplayChart = React.forwardRef<MainReplayChartHandle, MainRepla
               }),
             };
       seriesRef.current = nextSeries;
+      markersPluginRef.current = createSeriesMarkers<UTCTimestamp>(
+        nextSeries.api as ISeriesApi<SeriesType, UTCTimestamp>,
+        markersRef.current
+      );
       if (barsRef.current.length > 0) {
         applySeriesData(nextSeries, barsRef.current);
         applyDynamicZoomLimits(chart, barsRef.current.length);
@@ -276,6 +290,13 @@ export const MainReplayChart = React.forwardRef<MainReplayChartHandle, MainRepla
         if (autoFollowRef.current) {
           chartRef.current.timeScale().scrollToRealTime();
         }
+      },
+      setMarkers(markers: SeriesMarker<UTCTimestamp>[]) {
+        markersRef.current = markers;
+        markersPluginRef.current?.setMarkers(markers);
+      },
+      getBars() {
+        return barsRef.current;
       },
       fitAllHistory: handleFitAllHistory,
       zoomToReplay: handleZoomToReplay,

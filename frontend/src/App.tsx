@@ -1,18 +1,23 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   apiClient,
   ApiClientError,
   type DailyBar,
   type OverviewResponse,
   type ReplayBarsResponse,
+  type SimulateRequest,
+  type SimulateResponse,
   type SymbolInfo,
 } from './api/client';
+import { EndingModal } from './components/EndingModal';
 import { MainReplayChart, type MainReplayChartHandle } from './components/MainReplayChart';
 import { OverviewMinimap } from './components/OverviewMinimap';
 import { PlaybackBar } from './components/PlaybackBar';
+import { SimulatorPanel } from './components/SimulatorPanel';
 import { TopBar } from './components/TopBar';
 import { UploadModal } from './components/UploadModal';
 import { ReplayEngine } from './engine/replayEngine';
+import { buildVisibleChartMarkers, computeLiveHudSnapshot } from './engine/simulationSync';
 import { TimeframeStream, buildTimeframeBars } from './engine/timeframe';
 import type { ReplayBar, ReplaySnapshot, Timeframe } from './engine/types';
 
@@ -160,6 +165,11 @@ export const App: React.FC = () => {
   const [autoPlayOnClick, setAutoPlayOnClick] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
   const [uploadOpen, setUploadOpen] = useState<boolean>(false);
+  const [simOpen, setSimOpen] = useState<boolean>(false);
+  const [simTab, setSimTab] = useState<'setup' | 'hud'>('setup');
+  const [simLoading, setSimLoading] = useState<boolean>(false);
+  const [simulation, setSimulation] = useState<SimulateResponse | null>(null);
+  const [endingOpen, setEndingOpen] = useState<boolean>(false);
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const [snapshot, setSnapshot] = useState<ReplaySnapshot>({
     status: 'idle',
@@ -178,6 +188,7 @@ export const App: React.FC = () => {
   const chartRef = useRef<MainReplayChartHandle | null>(null);
   const requestGuardRef = useRef<RequestGuard>(createRequestGuard());
   const overviewRef = useRef<OverviewResponse | null>(null);
+  const simulationRef = useRef<SimulateResponse | null>(null);
   const timeframeRef = useRef<Timeframe>('1H');
   const tfStreamRef = useRef<TimeframeStream>(new TimeframeStream('1H', 'America/New_York'));
   const nextCursorRef = useRef<string | null>(null);
@@ -320,7 +331,12 @@ export const App: React.FC = () => {
         chartRef.current?.updateBar(agg);
       },
       onRangeEnd: () => {
-        showToast('선택한 구간의 리플레이가 종료되었습니다.');
+        if (simulationRef.current) {
+          setEndingOpen(true);
+          showToast('시뮬레이션 리플레이가 종료되어 결말 성적표를 열었습니다.');
+        } else {
+          showToast('선택한 구간의 리플레이가 종료되었습니다.');
+        }
       },
       onNeedMoreBars: async () => {
         const cursor = nextCursorRef.current;
@@ -417,6 +433,88 @@ export const App: React.FC = () => {
     loadReplayRange(targetSymbol, nextStart, nextEnd, false);
   };
 
+  const loadSymbolWithRange = useCallback(
+    async (symbol: string, start: string, end: string, autoStart: boolean) => {
+      const reqId = requestGuardRef.current.next();
+      setLoading(true);
+      engine.pause();
+      try {
+        let ov = overviewRef.current;
+        if (!ov || ov.symbol !== symbol) {
+          ov = await apiClient.fetchOverview(symbol);
+          if (!requestGuardRef.current.isCurrent(reqId)) return;
+        }
+        const res = await apiClient.fetchReplayBars({
+          symbol: ov.symbol,
+          start,
+          end,
+          contextDays: 60,
+          limitBars: 1500,
+        });
+        if (!requestGuardRef.current.isCurrent(reqId)) return;
+        overviewRef.current = ov;
+        setOverview(ov);
+        commitReplayBars(ov.symbol, start, end, res, autoStart, ov);
+      } catch (err) {
+        if (!requestGuardRef.current.isCurrent(reqId)) return;
+        showToast(
+          err instanceof ApiClientError ? err.message : '차트 데이터를 불러오지 못했습니다.',
+          true
+        );
+      } finally {
+        if (requestGuardRef.current.isCurrent(reqId)) {
+          setLoading(false);
+        }
+      }
+    },
+    [commitReplayBars, engine, showToast]
+  );
+
+  const handleRunSimulation = useCallback(
+    async (req: SimulateRequest, mode: 'replay' | 'instant') => {
+      setSimLoading(true);
+      try {
+        const res = await apiClient.simulatePortfolio(req);
+        simulationRef.current = res;
+        setSimulation(res);
+        setSimTab('hud');
+        if (res.notice) {
+          showToast(res.notice);
+        }
+        if (mode === 'instant') {
+          setEndingOpen(true);
+        } else {
+          setEndingOpen(false);
+          const primarySymbol = res.allocations.some((a) => a.symbol === activeSymbol)
+            ? activeSymbol
+            : res.allocations[0].symbol;
+          await loadSymbolWithRange(
+            primarySymbol,
+            res.effective_start_date,
+            res.effective_end_date,
+            true
+          );
+        }
+      } catch (err) {
+        showToast(
+          err instanceof ApiClientError ? err.message : '시뮬레이션 계산에 실패했습니다.',
+          true
+        );
+      } finally {
+        setSimLoading(false);
+      }
+    },
+    [activeSymbol, loadSymbolWithRange, showToast]
+  );
+
+  const handleClearSimulation = useCallback(() => {
+    simulationRef.current = null;
+    setSimulation(null);
+    setEndingOpen(false);
+    setSimTab('setup');
+    chartRef.current?.setMarkers([]);
+  }, []);
+
   const displayBar = snapshot.liveBar ?? snapshot.currentBar;
   const displayTimeSec = snapshot.liveTimeSec ?? displayBar?.time ?? null;
   const isPlaying = snapshot.status === 'playing';
@@ -424,6 +522,46 @@ export const App: React.FC = () => {
     displayTimeSec !== null && overview
       ? epochToDateStr(displayTimeSec, overview.timezone)
       : startDate || null;
+
+  const handleSelectHoldingSymbol = useCallback(
+    (symbol: string) => {
+      if (!simulation || symbol === activeSymbol) return;
+      const targetStart =
+        currentDateStr &&
+        currentDateStr >= simulation.effective_start_date &&
+        currentDateStr <= simulation.effective_end_date
+          ? currentDateStr
+          : simulation.effective_start_date;
+      loadSymbolWithRange(symbol, targetStart, simulation.effective_end_date, false);
+    },
+    [activeSymbol, currentDateStr, loadSymbolWithRange, simulation]
+  );
+
+  const liveHud = useMemo(
+    () =>
+      simulation
+        ? computeLiveHudSnapshot(simulation, currentDateStr, activeSymbol, displayBar?.close ?? null)
+        : null,
+    [simulation, currentDateStr, activeSymbol, displayBar?.close]
+  );
+
+  // Sync chart buy markers strictly up to currentDateStr (never exposing future buys)
+  useEffect(() => {
+    if (!simulation) {
+      chartRef.current?.setMarkers([]);
+      return;
+    }
+    const visibleBars = chartRef.current?.getBars() ?? [];
+    const markers = buildVisibleChartMarkers(
+      simulation.selected.trades,
+      activeSymbol,
+      currentDateStr,
+      visibleBars,
+      overview?.timezone ?? 'America/New_York',
+      timeframe
+    );
+    chartRef.current?.setMarkers(markers);
+  }, [simulation, activeSymbol, currentDateStr, overview?.timezone, timeframe, snapshot.currentIndex, loading]);
 
   return (
     <div className="terminal-shell">
@@ -437,24 +575,50 @@ export const App: React.FC = () => {
         referenceClose={referenceClose}
         timeframe={timeframe}
         chartMode={chartMode}
+        simulatorOpen={simOpen}
+        hasSimulation={simulation !== null}
         onSelectSymbol={loadSymbol}
         onChangeTimeframe={handleChangeTimeframe}
         onChangeChartMode={setChartMode}
         onOpenUpload={() => setUploadOpen(true)}
+        onToggleSimulator={() => setSimOpen((v) => !v)}
+        onOpenEnding={() => setEndingOpen(true)}
       />
 
-      <MainReplayChart
-        ref={chartRef}
-        symbolName={overview?.name ?? activeSymbol}
-        minDate={overview?.min_date ?? ''}
-        timezone={overview?.timezone ?? 'America/New_York'}
-        timeframe={timeframe}
-        currentBar={displayBar}
-        liveTimeSec={displayTimeSec}
-        isPlaying={isPlaying}
-        chartMode={chartMode}
-        loading={loading}
-      />
+      <div className="workspace-stage">
+        <MainReplayChart
+          ref={chartRef}
+          symbolName={overview?.name ?? activeSymbol}
+          minDate={overview?.min_date ?? ''}
+          timezone={overview?.timezone ?? 'America/New_York'}
+          timeframe={timeframe}
+          currentBar={displayBar}
+          liveTimeSec={displayTimeSec}
+          isPlaying={isPlaying}
+          chartMode={chartMode}
+          loading={loading}
+        />
+
+        <SimulatorPanel
+          open={simOpen}
+          tab={simTab}
+          symbols={symbols}
+          activeSymbol={activeSymbol}
+          startDate={startDate}
+          endDate={endDate}
+          minDate={overview?.min_date ?? ''}
+          maxDate={overview?.max_date ?? ''}
+          loading={simLoading}
+          simulation={simulation}
+          liveHud={liveHud}
+          onChangeTab={setSimTab}
+          onRunSimulation={handleRunSimulation}
+          onSelectHoldingSymbol={handleSelectHoldingSymbol}
+          onOpenEnding={() => setEndingOpen(true)}
+          onClearSimulation={handleClearSimulation}
+          onClose={() => setSimOpen(false)}
+        />
+      </div>
 
       <PlaybackBar
         status={snapshot.status}
@@ -499,6 +663,30 @@ export const App: React.FC = () => {
             apiClient.fetchSymbols().then(setSymbols).catch(() => {});
             loadSymbol(activeSymbol);
           }}
+        />
+      )}
+
+      {endingOpen && simulation && (
+        <EndingModal
+          simulation={simulation}
+          onReplayFromStart={() => {
+            setEndingOpen(false);
+            const primarySymbol = simulation.allocations.some((a) => a.symbol === activeSymbol)
+              ? activeSymbol
+              : simulation.allocations[0].symbol;
+            loadSymbolWithRange(
+              primarySymbol,
+              simulation.effective_start_date,
+              simulation.effective_end_date,
+              true
+            );
+          }}
+          onEditStrategy={() => {
+            setEndingOpen(false);
+            setSimOpen(true);
+            setSimTab('setup');
+          }}
+          onClose={() => setEndingOpen(false)}
         />
       )}
     </div>
