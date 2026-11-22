@@ -152,4 +152,35 @@ describe('ReplayEngine', () => {
     expect(engine.getSnapshot().totalLoaded).toBe(4);
     expect(engine.getSnapshot().hasMore).toBe(false);
   });
+
+  it('transitions from buffering to ended and fires onRangeEnd when final page appends 0 bars', () => {
+    const onRangeEnd = vi.fn();
+    const engine = new ReplayEngine({ onRangeEnd });
+    engine.load(makeBars(5, 2), true);
+    engine.play();
+
+    // Advance past all 3 replay bars while hasMore=true -> enters buffering
+    for (let i = 0; i < 4; i++) {
+      engine.tick(200);
+    }
+    expect(engine.getSnapshot().status).toBe('buffering');
+
+    engine.appendBars([], false);
+    expect(engine.getSnapshot().status).toBe('ended');
+    expect(onRangeEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it('pauses when togglePlay is called during buffering', () => {
+    const engine = new ReplayEngine();
+    engine.load(makeBars(5, 2), true);
+    engine.play();
+
+    for (let i = 0; i < 4; i++) {
+      engine.tick(200);
+    }
+    expect(engine.getSnapshot().status).toBe('buffering');
+
+    engine.togglePlay();
+    expect(engine.getSnapshot().status).toBe('paused');
+  });
 });

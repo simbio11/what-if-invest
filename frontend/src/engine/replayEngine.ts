@@ -84,8 +84,13 @@ export class ReplayEngine {
     }
     this.hasMore = hasMore;
     this.prefetchRequested = false;
-    if (this.status === 'buffering' && this.currentIndex < this.bars.length) {
-      this.status = 'playing';
+    if (this.status === 'buffering') {
+      if (this.currentIndex < this.bars.length) {
+        this.status = 'playing';
+      } else if (!this.hasMore) {
+        this.handleBufferEdge();
+        return;
+      }
     }
     this.emitState();
   }
@@ -107,7 +112,7 @@ export class ReplayEngine {
   }
 
   togglePlay(): void {
-    if (this.status === 'playing') {
+    if (this.status === 'playing' || this.status === 'buffering') {
       this.pause();
     } else {
       this.play();
