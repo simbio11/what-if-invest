@@ -40,6 +40,23 @@ def _group_by_date(df: pd.DataFrame | None, dates_set: set[str]) -> dict[str, pd
     return by_date
 
 
+def _split_coverage_range(
+    min_d: str,
+    max_d: str,
+    cutoff: str,
+    real_source: DataSourceTag,
+) -> list[CoverageSegment]:
+    """Partition [min_d, max_d] into interpolated and real-hourly coverage around cutoff."""
+    if max_d < cutoff:
+        return [CoverageSegment(from_date=min_d, to_date=max_d, source="interpolated")]
+    if min_d >= cutoff:
+        return [CoverageSegment(from_date=min_d, to_date=max_d, source=real_source)]
+    return [
+        CoverageSegment(from_date=min_d, to_date=cutoff, source="interpolated"),
+        CoverageSegment(from_date=cutoff, to_date=max_d, source=real_source),
+    ]
+
+
 class MarketDataResolver:
     """Resolves daily/hourly market data across local overrides, CFD/recent hourly feeds, and daily interpolation."""
 
@@ -168,24 +185,27 @@ class MarketDataResolver:
     def _build_coverage(self, spec: PresetSpec, daily_df: pd.DataFrame) -> list[CoverageSegment]:
         min_d = str(daily_df["date"].iloc[0])
         max_d = str(daily_df["date"].iloc[-1])
-        segments: list[CoverageSegment] = []
+
+        if spec.dukascopy_instrument and spec.dukascopy_start_year:
+            cutoff = f"{spec.dukascopy_start_year}-09-19"
+            real_source: DataSourceTag = "dukascopy"
+        else:
+            cutoff = (date.today() - timedelta(days=720)).isoformat()
+            real_source = "yahoo_1h"
+
+        segments = _split_coverage_range(min_d, max_d, cutoff, real_source)
+
+        local_daily = self.local.load_daily(spec.symbol)
+        if local_daily is not None and not local_daily.empty:
+            segments.append(
+                CoverageSegment(
+                    from_date=str(local_daily["date"].iloc[0]),
+                    to_date=str(local_daily["date"].iloc[-1]),
+                    source="local_interpolated",
+                )
+            )
 
         local_h = self.local.load_hourly(spec.symbol)
-        if spec.dukascopy_instrument and spec.dukascopy_start_year:
-            duka_start = f"{spec.dukascopy_start_year}-09-19"
-            if min_d < duka_start <= max_d:
-                segments.append(CoverageSegment(from_date=min_d, to_date=duka_start, source="interpolated"))
-                segments.append(CoverageSegment(from_date=duka_start, to_date=max_d, source="dukascopy"))
-            else:
-                segments.append(CoverageSegment(from_date=min_d, to_date=max_d, source="interpolated"))
-        else:
-            yahoo_1h_start = (date.today() - timedelta(days=720)).isoformat()
-            if min_d < yahoo_1h_start <= max_d:
-                segments.append(CoverageSegment(from_date=min_d, to_date=yahoo_1h_start, source="interpolated"))
-                segments.append(CoverageSegment(from_date=yahoo_1h_start, to_date=max_d, source="yahoo_1h"))
-            else:
-                segments.append(CoverageSegment(from_date=min_d, to_date=max_d, source="yahoo_1h"))
-
         if local_h is not None and not local_h.empty:
             segments.append(
                 CoverageSegment(
@@ -349,7 +369,7 @@ class MarketDataResolver:
 
         bars: list[ReplayBar] = []
         replay_start_time: int | None = None
-        last_time = -1
+        last_time: int | None = None
 
         for row in chunk_daily.itertuples(index=False):
             d_str = str(row.date)
@@ -383,7 +403,7 @@ class MarketDataResolver:
 
             for b in day_df.itertuples(index=False):
                 t = int(b.time)
-                if t <= last_time:
+                if last_time is not None and t <= last_time:
                     continue
                 last_time = t
                 if not is_ctx and replay_start_time is None:

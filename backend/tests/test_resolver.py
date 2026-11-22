@@ -235,3 +235,114 @@ def test_resolver_yahoo_1h_recent_and_local_interpolated_and_past_cursor(tmp_pat
     assert empty_resp.has_more is False
     assert empty_resp.next_cursor is None
     assert empty_resp.replay_start_time is None
+
+
+def test_resolver_pre_1970_bars_preserve_negative_timestamps(tmp_path: Path):
+    pre_1970_daily = pd.DataFrame(
+        {
+            "date": ["1929-10-24", "1929-10-25"],
+            "open": [28.0, 27.5],
+            "high": [29.0, 28.5],
+            "low": [26.0, 26.5],
+            "close": [27.5, 28.0],
+            "volume": [1000.0, 1200.0],
+        }
+    )
+    resolver = MarketDataResolver(
+        cache=ParquetCacheStore(tmp_path / "cache"),
+        local_provider=LocalFileProvider(tmp_path / "local"),
+        yahoo_provider=StubYahoo(pre_1970_daily),
+        stooq_provider=StubStooq(),
+        dukascopy_provider=StubDukascopy(),
+    )
+
+    resp = resolver.get_replay_bars("^GSPC", start="1929-10-24", end="1929-10-25", context_days=0, limit_bars=50)
+    assert len(resp.bars) == 12
+    assert resp.replay_start_time is not None
+    assert resp.replay_start_time < 0
+    times = [b.time for b in resp.bars]
+    assert all(t < 0 for t in times)
+    assert times == sorted(set(times))
+
+
+def test_resolver_build_coverage_handles_before_after_cutoff_and_local_daily(tmp_path: Path):
+    from datetime import date, timedelta
+
+    # 1) Non-Dukascopy (^IXIC) entirely before yahoo_1h 720-day cutoff -> single "interpolated" segment
+    old_daily = pd.DataFrame(
+        {
+            "date": ["2010-01-04", "2010-01-05"],
+            "open": [100.0, 101.0],
+            "high": [102.0, 103.0],
+            "low": [99.0, 100.0],
+            "close": [101.0, 102.0],
+            "volume": [1000.0, 1100.0],
+        }
+    )
+    local1 = LocalFileProvider(tmp_path / "local1")
+    local_daily_csv = (
+        "date,open,high,low,close,volume\n"
+        "2010-01-04,100,102,99,101,1000\n"
+    ).encode("utf-8")
+    local1.save_upload("^IXIC", "daily.csv", local_daily_csv, "America/New_York")
+
+    r_old = MarketDataResolver(
+        cache=ParquetCacheStore(tmp_path / "cache1"),
+        local_provider=local1,
+        yahoo_provider=StubYahoo(old_daily),
+        stooq_provider=StubStooq(),
+        dukascopy_provider=StubDukascopy(),
+    )
+    ov_old = r_old.get_overview("^IXIC")
+    assert [(c.from_date, c.to_date, c.source) for c in ov_old.coverage] == [
+        ("2010-01-04", "2010-01-05", "interpolated"),
+        ("2010-01-04", "2010-01-04", "local_interpolated"),
+    ]
+
+    # 2) Dukascopy (^GSPC) entirely after 2011-09-19 cutoff -> single "dukascopy" segment
+    post_duka_daily = pd.DataFrame(
+        {
+            "date": ["2020-01-02", "2020-01-03"],
+            "open": [3240.0, 3226.0],
+            "high": [3258.0, 3246.0],
+            "low": [3235.0, 3222.0],
+            "close": [3257.0, 3234.0],
+            "volume": [1000.0, 1100.0],
+        }
+    )
+    r_duka = MarketDataResolver(
+        cache=ParquetCacheStore(tmp_path / "cache2"),
+        local_provider=LocalFileProvider(tmp_path / "local2"),
+        yahoo_provider=StubYahoo(post_duka_daily),
+        stooq_provider=StubStooq(),
+        dukascopy_provider=StubDukascopy(),
+    )
+    ov_duka = r_duka.get_overview("^GSPC")
+    assert [(c.from_date, c.to_date, c.source) for c in ov_duka.coverage] == [
+        ("2020-01-02", "2020-01-03", "dukascopy"),
+    ]
+
+    # 3) Non-Dukascopy (^IXIC) entirely after yahoo_1h 720-day cutoff -> single "yahoo_1h" segment
+    d1 = (date.today() - timedelta(days=5)).isoformat()
+    d2 = (date.today() - timedelta(days=3)).isoformat()
+    recent_daily = pd.DataFrame(
+        {
+            "date": [d1, d2],
+            "open": [100.0, 101.0],
+            "high": [102.0, 103.0],
+            "low": [99.0, 100.0],
+            "close": [101.0, 102.0],
+            "volume": [1000.0, 1100.0],
+        }
+    )
+    r_recent = MarketDataResolver(
+        cache=ParquetCacheStore(tmp_path / "cache3"),
+        local_provider=LocalFileProvider(tmp_path / "local3"),
+        yahoo_provider=StubYahoo(recent_daily),
+        stooq_provider=StubStooq(),
+        dukascopy_provider=StubDukascopy(),
+    )
+    ov_recent = r_recent.get_overview("^IXIC")
+    assert [(c.from_date, c.to_date, c.source) for c in ov_recent.coverage] == [
+        (d1, d2, "yahoo_1h"),
+    ]
