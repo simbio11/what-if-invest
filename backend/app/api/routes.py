@@ -2,15 +2,28 @@
 from fastapi import APIRouter, File, Query, UploadFile
 from fastapi.responses import JSONResponse
 
-from app.models import OverviewResponse, ReplayBarsResponse, SymbolsResponse, UploadResponse
+from app.models import (
+    OverviewResponse,
+    ReplayBarsResponse,
+    SimulateRequest,
+    SimulateResponse,
+    SymbolsResponse,
+    UploadResponse,
+)
 from app.providers.local_file import LocalFileProvider, LocalFileValidationError
 from app.providers.presets import get_symbol_spec
 from app.services.resolver import InvalidDateRangeError, MarketDataResolver, SymbolNotFoundError
+from app.services.simulator import (
+    InvalidAllocationError,
+    InvalidSimulationParamsError,
+    PortfolioSimulator,
+)
 
 
 def create_router(resolver: MarketDataResolver, local_provider: LocalFileProvider) -> APIRouter:
-    """Create FastAPI router exposing symbol listing, overview, replay bars, and file upload endpoints."""
+    """Create FastAPI router exposing symbol listing, overview, replay bars, upload, and simulation endpoints."""
     router = APIRouter(prefix="/api")
+    simulator = PortfolioSimulator(resolver)
 
     @router.get("/symbols", response_model=SymbolsResponse)
     def get_symbols() -> SymbolsResponse:
@@ -60,5 +73,18 @@ def create_router(resolver: MarketDataResolver, local_provider: LocalFileProvide
             return UploadResponse(**meta)
         except LocalFileValidationError as exc:
             return JSONResponse(status_code=422, content={"detail": str(exc), "code": "INVALID_FILE_SCHEMA"})
+
+    @router.post("/simulate", response_model=SimulateResponse)
+    def run_simulation(payload: SimulateRequest):
+        try:
+            return simulator.simulate(payload)
+        except InvalidAllocationError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc), "code": "INVALID_ALLOCATION"})
+        except InvalidSimulationParamsError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc), "code": "INVALID_SIMULATION_PARAMS"})
+        except InvalidDateRangeError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc), "code": "INVALID_DATE_RANGE"})
+        except SymbolNotFoundError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc), "code": "SYMBOL_NOT_FOUND"})
 
     return router

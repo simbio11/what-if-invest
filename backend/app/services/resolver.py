@@ -216,6 +216,12 @@ class MarketDataResolver:
             )
         return segments
 
+    def get_daily_dataframe(self, symbol: str) -> tuple[PresetSpec, pd.DataFrame, str | None]:
+        """Return resolved symbol metadata, full sorted daily OHLCV DataFrame, and optional notice."""
+        spec = get_symbol_spec(symbol)
+        daily_df, notice = self._get_daily_df(spec)
+        return spec, daily_df, notice
+
     def get_overview(self, symbol: str) -> OverviewResponse:
         spec = get_symbol_spec(symbol)
         daily_df, notice = self._get_daily_df(spec)

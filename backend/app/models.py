@@ -83,3 +83,136 @@ class UploadResponse(BaseModel):
 class ApiError(BaseModel):
     detail: str
     code: str
+
+
+# ==================== Phase 2: Portfolio & Strategy Simulator ====================
+
+StrategyType = Literal["dca", "lump_sum", "dip_buy", "ma_weighted"]
+FrequencyType = Literal["daily", "weekly", "monthly"]
+CurrencyType = Literal["KRW", "USD"]
+EndingGrade = Literal["S", "A", "B", "C", "D"]
+
+
+class AllocationItem(BaseModel):
+    symbol: str
+    weight: float
+
+
+class DipTier(BaseModel):
+    drop_pct: float
+    buy_ratio: float
+
+
+class StrategyParams(BaseModel):
+    dip_tiers: list[DipTier] = [
+        DipTier(drop_pct=5.0, buy_ratio=0.25),
+        DipTier(drop_pct=10.0, buy_ratio=0.35),
+        DipTier(drop_pct=20.0, buy_ratio=0.50),
+        DipTier(drop_pct=30.0, buy_ratio=1.0),
+    ]
+    dip_cooldown_days: int = 5
+    ma_window: int = 120
+    ma_above_mult: float = 0.5
+    ma_below_mult: float = 2.0
+
+
+class SimulateRequest(BaseModel):
+    allocations: list[AllocationItem]
+    start_date: str
+    end_date: str
+    currency: CurrencyType = "KRW"
+    initial_capital: float = 10_000_000.0
+    recurring_amount: float = 1_000_000.0
+    frequency: FrequencyType = "monthly"
+    strategy: StrategyType = "dca"
+    strategy_params: StrategyParams = StrategyParams()
+
+
+class ResolvedAllocation(BaseModel):
+    symbol: str
+    name: str
+    weight: float
+
+
+class HoldingSnapshot(BaseModel):
+    symbol: str
+    shares: float
+    price: float
+    value: float
+    cost_basis: float
+    return_pct: float
+
+
+class TimelinePoint(BaseModel):
+    date: str
+    equity: float
+    deposited: float
+    cash: float
+    return_pct: float
+    drawdown_pct: float
+    holdings: list[HoldingSnapshot]
+
+
+class TradeRecord(BaseModel):
+    date: str
+    symbol: str
+    amount: float
+    price: float
+    shares: float
+    reason: str
+    reason_label: str
+
+
+class SimulationSummary(BaseModel):
+    strategy: StrategyType
+    strategy_label: str
+    total_deposited: float
+    final_equity: float
+    final_cash: float
+    net_profit: float
+    total_return_pct: float
+    cagr_pct: float
+    max_drawdown_pct: float
+    buy_count: int
+    peak_date: str
+    peak_equity: float
+    trough_date: str
+    trough_drawdown_pct: float
+    win_vs_dca_pct: float
+
+
+class EndingCard(BaseModel):
+    grade: EndingGrade
+    title: str
+    subtitle: str
+    highlights: list[str]
+
+
+class SelectedStrategyResult(BaseModel):
+    summary: SimulationSummary
+    ending: EndingCard
+    timeline: list[TimelinePoint]
+    trades: list[TradeRecord]
+
+
+class EquityCurvePoint(BaseModel):
+    date: str
+    equity: float
+    deposited: float
+
+
+class StrategyComparisonItem(BaseModel):
+    rank: int
+    summary: SimulationSummary
+    equity_curve: list[EquityCurvePoint]
+
+
+class SimulateResponse(BaseModel):
+    currency: CurrencyType
+    effective_start_date: str
+    effective_end_date: str
+    notice: str | None = None
+    allocations: list[ResolvedAllocation]
+    selected: SelectedStrategyResult
+    comparisons: list[StrategyComparisonItem]
+

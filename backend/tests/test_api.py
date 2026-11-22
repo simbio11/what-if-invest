@@ -112,3 +112,75 @@ def test_health_and_replay_not_found(tmp_path: Path):
     r_404 = client.get("/api/symbols/BAD_TICKER/replay-bars", params={"start": "2024-01-03"})
     assert r_404.status_code == 404
     assert r_404.json()["code"] == "SYMBOL_NOT_FOUND"
+
+
+def test_simulate_endpoint_success_and_error_codes(tmp_path: Path):
+    client = _build_client(tmp_path)
+
+    r_ok = client.post(
+        "/api/simulate",
+        json={
+            "allocations": [{"symbol": "^GSPC", "weight": 1.0}],
+            "start_date": "2024-01-02",
+            "end_date": "2024-01-04",
+            "currency": "KRW",
+            "initial_capital": 1000000,
+            "recurring_amount": 500000,
+            "frequency": "daily",
+            "strategy": "dca",
+        },
+    )
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["currency"] == "KRW"
+    assert len(body["comparisons"]) == 4
+    assert body["selected"]["summary"]["strategy"] == "dca"
+    assert body["selected"]["ending"]["grade"] in {"S", "A", "B", "C", "D"}
+    assert len(body["selected"]["timeline"]) == 3
+    assert len(body["selected"]["trades"]) == 3
+
+    r_bad_weight = client.post(
+        "/api/simulate",
+        json={
+            "allocations": [{"symbol": "^GSPC", "weight": 0.4}],
+            "start_date": "2024-01-02",
+            "end_date": "2024-01-04",
+        },
+    )
+    assert r_bad_weight.status_code == 400
+    assert r_bad_weight.json()["code"] == "INVALID_ALLOCATION"
+
+    r_bad_params = client.post(
+        "/api/simulate",
+        json={
+            "allocations": [{"symbol": "^GSPC", "weight": 1.0}],
+            "start_date": "2024-01-02",
+            "end_date": "2024-01-04",
+            "initial_capital": 0,
+            "recurring_amount": 0,
+        },
+    )
+    assert r_bad_params.status_code == 400
+    assert r_bad_params.json()["code"] == "INVALID_SIMULATION_PARAMS"
+
+    r_bad_dates = client.post(
+        "/api/simulate",
+        json={
+            "allocations": [{"symbol": "^GSPC", "weight": 1.0}],
+            "start_date": "2024-01-04",
+            "end_date": "2024-01-02",
+        },
+    )
+    assert r_bad_dates.status_code == 400
+    assert r_bad_dates.json()["code"] == "INVALID_DATE_RANGE"
+
+    r_not_found = client.post(
+        "/api/simulate",
+        json={
+            "allocations": [{"symbol": "BAD_TICKER", "weight": 1.0}],
+            "start_date": "2024-01-02",
+            "end_date": "2024-01-04",
+        },
+    )
+    assert r_not_found.status_code == 404
+    assert r_not_found.json()["code"] == "SYMBOL_NOT_FOUND"
