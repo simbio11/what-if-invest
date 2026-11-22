@@ -179,6 +179,17 @@ export interface SimulateResponse {
   comparisons: StrategyComparisonItem[];
 }
 
+export type EventImpact = 'crash' | 'bull' | 'macro' | 'crisis';
+export type EventMarket = 'US' | 'KR' | 'GLOBAL';
+
+export interface MarketEvent {
+  date: string;
+  title: string;
+  summary: string;
+  impact: EventImpact;
+  market: EventMarket;
+}
+
 /** Structured error thrown when a backend REST API call returns a non-2xx response. */
 export class ApiClientError extends Error {
   readonly code: string;
@@ -286,5 +297,20 @@ export const apiClient = {
       body: JSON.stringify(req),
     });
     return parseResponse<SimulateResponse>(res);
+  },
+
+  async fetchEvents(params?: {
+    start?: string;
+    end?: string;
+    market?: 'US' | 'KR' | 'GLOBAL';
+  }): Promise<MarketEvent[]> {
+    const query = new URLSearchParams();
+    if (params?.start) query.set('start', params.start);
+    if (params?.end) query.set('end', params.end);
+    if (params?.market) query.set('market', params.market);
+    const qs = query.toString();
+    const res = await fetch(`/api/events${qs ? `?${qs}` : ''}`);
+    const body = await parseResponse<{ events: MarketEvent[] }>(res);
+    return body.events;
   },
 };

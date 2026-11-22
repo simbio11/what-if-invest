@@ -12,7 +12,9 @@ import {
 } from './App';
 import { ReplayEngine } from './engine/replayEngine';
 import { EndingModal } from './components/EndingModal';
+import { GameModePanel } from './components/GameModePanel';
 import { MainReplayChart, toCandlestickPoint, toLinePoint } from './components/MainReplayChart';
+import { NewsTickerBar, filterPassedEvents } from './components/NewsTickerBar';
 import {
   OverviewMinimap,
   computeSpoilerMaskPct,
@@ -22,7 +24,13 @@ import { PlaybackBar } from './components/PlaybackBar';
 import { SimulatorPanel } from './components/SimulatorPanel';
 import { TopBar, formatClock, formatClockWithWeekday, sourceLabel } from './components/TopBar';
 import { UploadModal } from './components/UploadModal';
-import type { DailyBar, OverviewResponse, SimulateResponse, SymbolInfo } from './api/client';
+import type { DailyBar, MarketEvent, OverviewResponse, SimulateResponse, SymbolInfo } from './api/client';
+import {
+  advanceManualGameDate,
+  createManualGame,
+  executeManualBuy,
+  finalizePlayerBattle,
+} from './engine/manualGameEngine';
 import { computeLiveHudSnapshot } from './engine/simulationSync';
 import type { ReplayBar } from './engine/types';
 
@@ -725,5 +733,95 @@ describe('Trading terminal components SSR markup', () => {
     expect(endingHtml).toContain('4종 전략 자산 성장 곡선 비교');
     expect(endingHtml).toContain('🏆 1위');
     expect(endingHtml).toContain('내 선택');
+
+    // Phase 3: NewsTickerBar strictly hides future events & GameModePanel + 5-way EndingModal
+    const events: MarketEvent[] = [
+      {
+        date: '2008-09-15',
+        title: '리먼 브라더스 파산 보호 신청',
+        summary: '금융위기 본격화',
+        impact: 'crash',
+        market: 'GLOBAL',
+      },
+      {
+        date: '2020-03-09',
+        title: '코로나 패닉 서킷브레이커',
+        summary: '미래 사건',
+        impact: 'crash',
+        market: 'GLOBAL',
+      },
+    ];
+    expect(filterPassedEvents(events, '2008-09-20')).toHaveLength(1);
+    const tickerHtml = renderToStaticMarkup(
+      <NewsTickerBar
+        events={events}
+        currentDateStr="2008-09-20"
+        visible={true}
+        onClose={() => {}}
+      />
+    );
+    expect(tickerHtml).toContain('리먼 브라더스 파산 보호 신청');
+    expect(tickerHtml).toContain('BREAKING');
+    expect(tickerHtml).not.toContain('코로나 패닉 서킷브레이커');
+
+    const lobbyHtml = renderToStaticMarkup(
+      <GameModePanel
+        open={true}
+        loading={false}
+        activeSymbol="^GSPC"
+        activeSymbolName="S&P 500"
+        startDate="2008-09-01"
+        endDate="2015-12-31"
+        currentDateStr="2008-09-02"
+        livePrice={1200}
+        game={null}
+        onStartScenario={() => {}}
+        onBuy={() => {}}
+        onSell={() => {}}
+        onFinishBattle={() => {}}
+        onResetToLobby={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(lobbyHtml).toContain('2008 리먼 쇼크 생존기');
+    expect(lobbyHtml).toContain('VS 4 AI');
+
+    let g = createManualGame(sampleSim);
+    g = advanceManualGameDate(g, '2008-09-02', 1200);
+    g = executeManualBuy(g, 0.5, 1220362200, '2008-09-02', 1200);
+    const activeGameHtml = renderToStaticMarkup(
+      <GameModePanel
+        open={true}
+        loading={false}
+        activeSymbol="^GSPC"
+        activeSymbolName="S&P 500"
+        startDate="2008-09-02"
+        endDate="2015-12-31"
+        currentDateStr="2008-09-02"
+        livePrice={1200}
+        game={g}
+        onStartScenario={() => {}}
+        onBuy={() => {}}
+        onSell={() => {}}
+        onFinishBattle={() => {}}
+        onResetToLobby={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(activeGameHtml).toContain('매수 50%');
+    expect(activeGameHtml).toContain('실시간 VS AI 순위표');
+
+    const battle = finalizePlayerBattle(g, '2015-12-31', 2100);
+    const battleEndingHtml = renderToStaticMarkup(
+      <EndingModal
+        simulation={sampleSim}
+        playerBattle={battle}
+        onReplayFromStart={() => {}}
+        onEditStrategy={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(battleEndingHtml).toContain('나의 수동 매매 (Player)');
+    expect(battleEndingHtml).toContain('5자 통합 대결 성적표');
   });
 });

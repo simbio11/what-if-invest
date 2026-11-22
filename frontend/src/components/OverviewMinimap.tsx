@@ -15,6 +15,7 @@ interface OverviewMinimapProps {
   minDate: string;
   maxDate: string;
   currentDateStr: string | null;
+  forceSpoilerHide?: boolean;
   onSelectDate: (dateStr: string) => void;
 }
 
@@ -58,6 +59,7 @@ export const OverviewMinimap: React.FC<OverviewMinimapProps> = ({
   minDate,
   maxDate,
   currentDateStr,
+  forceSpoilerHide = false,
   onSelectDate,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -137,22 +139,28 @@ export const OverviewMinimap: React.FC<OverviewMinimapProps> = ({
     }
   }, [bars]);
 
-  const maskWidthPct = computeSpoilerMaskPct(bars, currentDateStr, spoilerHide);
+  const effectiveSpoilerHide = forceSpoilerHide || spoilerHide;
+  const maskWidthPct = computeSpoilerMaskPct(bars, currentDateStr, effectiveSpoilerHide);
 
   return (
     <section className={`minimap-section ${collapsed ? 'collapsed' : ''}`}>
       <div className="minimap-header">
         <span className="minimap-title">
           <strong>전체 역사 타임라인 ({minDate || '—'} ~ {maxDate || '—'})</strong>
-          <span>· 원하는 날짜를 클릭하면 그 시점으로 즉시 이동합니다</span>
+          <span>
+            {forceSpoilerHide
+              ? '· 🎮 블라인드 게임 모드 진행 중 (미래 차트 잠금)'
+              : '· 원하는 날짜를 클릭하면 그 시점으로 즉시 이동합니다'}
+          </span>
         </span>
         <div className="playback-group">
           <button
             type="button"
-            className={`btn sm ${spoilerHide ? 'active' : ''}`}
+            className={`btn sm ${effectiveSpoilerHide ? 'active' : ''}`}
+            disabled={forceSpoilerHide}
             onClick={() => setSpoilerHide((v) => !v)}
           >
-            스포일러 방지
+            {forceSpoilerHide ? '🔒 블라인드 잠금' : '스포일러 방지'}
           </button>
           <button type="button" className="btn sm" onClick={() => setCollapsed((v) => !v)}>
             {collapsed ? '타임라인 펼치기 ▲' : '접기 ▼'}
@@ -162,7 +170,7 @@ export const OverviewMinimap: React.FC<OverviewMinimapProps> = ({
       {!collapsed && (
         <div className="minimap-canvas-wrap">
           <div ref={containerRef} className="chart-canvas" />
-          {spoilerHide && maskWidthPct > 0 && (
+          {effectiveSpoilerHide && maskWidthPct > 0 && (
             <div className="spoiler-mask" style={{ width: `${maskWidthPct}%` }} />
           )}
         </div>

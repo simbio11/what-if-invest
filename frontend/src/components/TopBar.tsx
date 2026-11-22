@@ -15,12 +15,17 @@ interface TopBarProps {
   chartMode: 'candlestick' | 'line';
   simulatorOpen?: boolean;
   hasSimulation?: boolean;
+  gameOpen?: boolean;
+  hasGame?: boolean;
+  newsOpen?: boolean;
   onSelectSymbol: (symbol: string) => void;
   onChangeTimeframe: (tf: Timeframe) => void;
   onChangeChartMode: (mode: 'candlestick' | 'line') => void;
   onOpenUpload: () => void;
   onToggleSimulator?: () => void;
   onOpenEnding?: () => void;
+  onToggleGame?: () => void;
+  onToggleNews?: () => void;
 }
 
 const WEEKDAYS_KO = ['일', '월', '화', '수', '목', '금', '토'];
@@ -87,12 +92,17 @@ export const TopBar: React.FC<TopBarProps> = ({
   chartMode,
   simulatorOpen = false,
   hasSimulation = false,
+  gameOpen = false,
+  hasGame = false,
+  newsOpen = true,
   onSelectSymbol,
   onChangeTimeframe,
   onChangeChartMode,
   onOpenUpload,
   onToggleSimulator,
   onOpenEnding,
+  onToggleGame,
+  onToggleNews,
 }) => {
   const [tickerInput, setTickerInput] = useState('');
 
@@ -241,21 +251,43 @@ export const TopBar: React.FC<TopBarProps> = ({
           CSV
         </button>
 
-        {hasSimulation && onOpenEnding && (
+        {onToggleNews && (
+          <button
+            type="button"
+            className={`btn sm ${newsOpen ? 'active' : ''}`}
+            onClick={onToggleNews}
+            title="역사적 시장 뉴스 티커 켜기/끄기"
+          >
+            📰 뉴스
+          </button>
+        )}
+
+        {(hasSimulation || hasGame) && onOpenEnding && (
           <button
             type="button"
             className="btn sm sim-ending-btn"
             onClick={onOpenEnding}
-            title="시뮬레이션 결말 및 4종 전략 비교 보기"
+            title="시뮬레이션 결말 및 전략 비교 보기"
           >
             🏆 결말
+          </button>
+        )}
+
+        {onToggleGame && (
+          <button
+            type="button"
+            className={`btn sm ${gameOpen ? 'primary' : ''}`}
+            onClick={onToggleGame}
+            title="블라인드 수동 매매 vs AI 4종 대결 모드"
+          >
+            🎮 대결
           </button>
         )}
 
         {onToggleSimulator && (
           <button
             type="button"
-            className={`btn ${simulatorOpen ? 'primary' : ''}`}
+            className={`btn sm ${simulatorOpen ? 'primary' : ''}`}
             onClick={onToggleSimulator}
             title="포트폴리오 & 투자 전략 시뮬레이터 패널 열기/닫기"
           >

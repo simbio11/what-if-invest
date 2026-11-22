@@ -3,6 +3,7 @@ import {
   apiClient,
   ApiClientError,
   type DailyBar,
+  type MarketEvent,
   type OverviewResponse,
   type ReplayBarsResponse,
   type SimulateRequest,
@@ -10,14 +11,32 @@ import {
   type SymbolInfo,
 } from './api/client';
 import { EndingModal } from './components/EndingModal';
+import { GameModePanel } from './components/GameModePanel';
 import { MainReplayChart, type MainReplayChartHandle } from './components/MainReplayChart';
+import { NewsTickerBar } from './components/NewsTickerBar';
 import { OverviewMinimap } from './components/OverviewMinimap';
 import { PlaybackBar } from './components/PlaybackBar';
 import { SimulatorPanel } from './components/SimulatorPanel';
 import { TopBar } from './components/TopBar';
 import { UploadModal } from './components/UploadModal';
+import {
+  advanceManualGameDate,
+  buildManualChartMarkers,
+  createManualGame,
+  executeManualBuy,
+  executeManualSell,
+  finalizePlayerBattle,
+  type GameScenario,
+  type ManualGameState,
+  type PlayerBattleResult,
+} from './engine/manualGameEngine';
 import { ReplayEngine } from './engine/replayEngine';
-import { buildVisibleChartMarkers, computeLiveHudSnapshot } from './engine/simulationSync';
+import {
+  DEFAULT_STRATEGY_PARAMS,
+  buildVisibleChartMarkers,
+  computeLiveHudSnapshot,
+  formatMoney,
+} from './engine/simulationSync';
 import { TimeframeStream, buildTimeframeBars } from './engine/timeframe';
 import type { ReplayBar, ReplaySnapshot, Timeframe } from './engine/types';
 
@@ -165,11 +184,15 @@ export const App: React.FC = () => {
   const [autoPlayOnClick, setAutoPlayOnClick] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
   const [uploadOpen, setUploadOpen] = useState<boolean>(false);
-  const [simOpen, setSimOpen] = useState<boolean>(false);
+  const [rightDock, setRightDock] = useState<'none' | 'simulator' | 'game'>('none');
   const [simTab, setSimTab] = useState<'setup' | 'hud'>('setup');
   const [simLoading, setSimLoading] = useState<boolean>(false);
   const [simulation, setSimulation] = useState<SimulateResponse | null>(null);
+  const [game, setGame] = useState<ManualGameState | null>(null);
+  const [playerBattle, setPlayerBattle] = useState<PlayerBattleResult | null>(null);
   const [endingOpen, setEndingOpen] = useState<boolean>(false);
+  const [newsOpen, setNewsOpen] = useState<boolean>(true);
+  const [marketEvents, setMarketEvents] = useState<MarketEvent[]>([]);
   const [toast, setToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const [snapshot, setSnapshot] = useState<ReplaySnapshot>({
     status: 'idle',
@@ -189,6 +212,9 @@ export const App: React.FC = () => {
   const requestGuardRef = useRef<RequestGuard>(createRequestGuard());
   const overviewRef = useRef<OverviewResponse | null>(null);
   const simulationRef = useRef<SimulateResponse | null>(null);
+  const gameRef = useRef<ManualGameState | null>(null);
+  const lastGameTickKeyRef = useRef<string>('');
+  const lastScenarioRef = useRef<GameScenario | null>(null);
   const timeframeRef = useRef<Timeframe>('1H');
   const tfStreamRef = useRef<TimeframeStream>(new TimeframeStream('1H', 'America/New_York'));
   const nextCursorRef = useRef<string | null>(null);
@@ -330,8 +356,16 @@ export const App: React.FC = () => {
         const agg = tfStreamRef.current.commitClosedBar(closedBar);
         chartRef.current?.updateBar(agg);
       },
-      onRangeEnd: () => {
-        if (simulationRef.current) {
+      onRangeEnd: (lastBar: ReplayBar) => {
+        if (gameRef.current) {
+          const tz = overviewRef.current?.timezone ?? 'America/New_York';
+          const endDateStr = epochToDateStr(lastBar.time, tz);
+          const result = finalizePlayerBattle(gameRef.current, endDateStr, lastBar.close);
+          setPlayerBattle(result);
+          setEndingOpen(true);
+          showToast('블라인드 대결이 종료되어 5자 통합 성적표를 열었습니다!');
+        } else if (simulationRef.current) {
+          setPlayerBattle(null);
           setEndingOpen(true);
           showToast('시뮬레이션 리플레이가 종료되어 결말 성적표를 열었습니다.');
         } else {
@@ -383,7 +417,7 @@ export const App: React.FC = () => {
     return () => cancelAnimationFrame(rafId);
   }, [engine]);
 
-  // Keyboard shortcuts: Space (play/pause), Left/Right (step)
+  // Keyboard shortcuts: Space (play/pause), Left/Right (step), B/S (game manual buy/sell)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (
@@ -401,11 +435,44 @@ export const App: React.FC = () => {
       } else if (e.code === 'ArrowLeft') {
         engine.stepBackward();
         syncVisibleToChart();
+      } else if (gameRef.current && (e.code === 'KeyB' || e.code === 'KeyS')) {
+        e.preventDefault();
+        const snap = engine.getSnapshot();
+        const bar = snap.liveBar ?? snap.currentBar;
+        const timeSec = snap.liveTimeSec ?? bar?.time ?? null;
+        if (!bar || timeSec === null) return;
+        const tz = overviewRef.current?.timezone ?? 'America/New_York';
+        const dStr = epochToDateStr(timeSec, tz);
+        const ratio = e.shiftKey ? 1.0 : 0.5;
+        setGame((prev) => {
+          if (!prev) return prev;
+          const next =
+            e.code === 'KeyB'
+              ? executeManualBuy(prev, ratio, timeSec, dStr, bar.close)
+              : executeManualSell(prev, ratio, timeSec, dStr, bar.close);
+          gameRef.current = next;
+          return next;
+        });
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [engine, syncVisibleToChart]);
+
+  // Fetch curated historical market events whenever market changes
+  useEffect(() => {
+    let active = true;
+    const market = overview?.market;
+    apiClient
+      .fetchEvents(market ? { market } : undefined)
+      .then((evs) => {
+        if (active) setMarketEvents(evs);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [overview?.market]);
 
   useEffect(() => {
     let mounted = true;
@@ -475,6 +542,9 @@ export const App: React.FC = () => {
       setSimLoading(true);
       try {
         const res = await apiClient.simulatePortfolio(req);
+        gameRef.current = null;
+        setGame(null);
+        setPlayerBattle(null);
         simulationRef.current = res;
         setSimulation(res);
         setSimTab('hud');
@@ -510,10 +580,57 @@ export const App: React.FC = () => {
   const handleClearSimulation = useCallback(() => {
     simulationRef.current = null;
     setSimulation(null);
+    setPlayerBattle(null);
     setEndingOpen(false);
     setSimTab('setup');
     chartRef.current?.setMarkers([]);
   }, []);
+
+  const handleStartGameScenario = useCallback(
+    async (scenario: GameScenario) => {
+      setSimLoading(true);
+      lastScenarioRef.current = scenario;
+      try {
+        const aiRes = await apiClient.simulatePortfolio({
+          allocations: [{ symbol: scenario.symbol, weight: 1.0 }],
+          start_date: scenario.startDate,
+          end_date: scenario.endDate,
+          currency: scenario.currency,
+          initial_capital: scenario.initialCapital,
+          recurring_amount: scenario.recurringAmount,
+          frequency: scenario.frequency,
+          strategy: 'dca',
+          strategy_params: DEFAULT_STRATEGY_PARAMS,
+        });
+        simulationRef.current = null;
+        setSimulation(null);
+        setPlayerBattle(null);
+        setEndingOpen(false);
+
+        const initialGame = createManualGame(aiRes);
+        gameRef.current = initialGame;
+        lastGameTickKeyRef.current = '';
+        setGame(initialGame);
+        setRightDock('game');
+
+        await loadSymbolWithRange(
+          aiRes.allocations[0].symbol,
+          aiRes.effective_start_date,
+          aiRes.effective_end_date,
+          true
+        );
+        showToast(`🎮 ${scenario.name} 시작! B(매수)·S(매도)로 AI 4종에 도전하세요.`);
+      } catch (err) {
+        showToast(
+          err instanceof ApiClientError ? err.message : '게임 시나리오를 시작하지 못했습니다.',
+          true
+        );
+      } finally {
+        setSimLoading(false);
+      }
+    },
+    [loadSymbolWithRange, showToast]
+  );
 
   const displayBar = snapshot.liveBar ?? snapshot.currentBar;
   const displayTimeSec = snapshot.liveTimeSec ?? displayBar?.time ?? null;
@@ -522,6 +639,76 @@ export const App: React.FC = () => {
     displayTimeSec !== null && overview
       ? epochToDateStr(displayTimeSec, overview.timezone)
       : startDate || null;
+
+  // Keep manual game deposit schedule & daily equity curve synced to replay date
+  useEffect(() => {
+    if (!gameRef.current || !currentDateStr || !displayBar) return;
+    const key = `${currentDateStr}|${displayBar.close.toFixed(4)}`;
+    if (lastGameTickKeyRef.current === key) return;
+    lastGameTickKeyRef.current = key;
+    setGame((prev) => {
+      if (!prev) return prev;
+      const next = advanceManualGameDate(prev, currentDateStr, displayBar.close);
+      gameRef.current = next;
+      return next;
+    });
+  }, [currentDateStr, displayBar]);
+
+  const handleGameBuy = useCallback(
+    (ratio: number) => {
+      if (!gameRef.current || !displayBar || displayTimeSec === null || !currentDateStr) return;
+      const beforeTrades = gameRef.current.trades.length;
+      const next = executeManualBuy(gameRef.current, ratio, displayTimeSec, currentDateStr, displayBar.close);
+      gameRef.current = next;
+      setGame(next);
+      if (next.trades.length > beforeTrades) {
+        const last = next.trades[next.trades.length - 1];
+        showToast(`▲ 매수 체결 · ${formatMoney(last.amount, next.currency, true)} @ ${last.price.toFixed(2)}`);
+      }
+    },
+    [currentDateStr, displayBar, displayTimeSec, showToast]
+  );
+
+  const handleGameSell = useCallback(
+    (ratio: number) => {
+      if (!gameRef.current || !displayBar || displayTimeSec === null || !currentDateStr) return;
+      const beforeTrades = gameRef.current.trades.length;
+      const next = executeManualSell(gameRef.current, ratio, displayTimeSec, currentDateStr, displayBar.close);
+      gameRef.current = next;
+      setGame(next);
+      if (next.trades.length > beforeTrades) {
+        const last = next.trades[next.trades.length - 1];
+        const pnlSign = last.realizedPnl >= 0 ? '+' : '';
+        showToast(
+          `▼ 매도 체결 · ${formatMoney(last.amount, next.currency, true)} (실현 ${pnlSign}${formatMoney(
+            last.realizedPnl,
+            next.currency,
+            true
+          )})`
+        );
+      }
+    },
+    [currentDateStr, displayBar, displayTimeSec, showToast]
+  );
+
+  const handleFinishBattle = useCallback(() => {
+    if (!gameRef.current) return;
+    engine.pause();
+    const finalDate = currentDateStr ?? gameRef.current.endDate;
+    const finalPrice = displayBar?.close ?? gameRef.current.avgCost;
+    const result = finalizePlayerBattle(gameRef.current, finalDate, finalPrice);
+    setPlayerBattle(result);
+    setEndingOpen(true);
+  }, [currentDateStr, displayBar?.close, engine]);
+
+  const handleResetGameLobby = useCallback(() => {
+    engine.pause();
+    gameRef.current = null;
+    setGame(null);
+    setPlayerBattle(null);
+    setEndingOpen(false);
+    chartRef.current?.setMarkers([]);
+  }, [engine]);
 
   const handleSelectHoldingSymbol = useCallback(
     (symbol: string) => {
@@ -545,23 +732,46 @@ export const App: React.FC = () => {
     [simulation, currentDateStr, activeSymbol, displayBar?.close]
   );
 
-  // Sync chart buy markers strictly up to currentDateStr (never exposing future buys)
+  // Sync chart buy/sell markers strictly up to currentDateStr (never exposing future trades)
   useEffect(() => {
+    const visibleBars = chartRef.current?.getBars() ?? [];
+    const tz = overview?.timezone ?? 'America/New_York';
+    if (game) {
+      const markers = buildManualChartMarkers(
+        game.trades,
+        currentDateStr,
+        visibleBars,
+        tz,
+        timeframe
+      );
+      chartRef.current?.setMarkers(markers);
+      return;
+    }
     if (!simulation) {
       chartRef.current?.setMarkers([]);
       return;
     }
-    const visibleBars = chartRef.current?.getBars() ?? [];
     const markers = buildVisibleChartMarkers(
       simulation.selected.trades,
       activeSymbol,
       currentDateStr,
       visibleBars,
-      overview?.timezone ?? 'America/New_York',
+      tz,
       timeframe
     );
     chartRef.current?.setMarkers(markers);
-  }, [simulation, activeSymbol, currentDateStr, overview?.timezone, timeframe, snapshot.currentIndex, loading]);
+  }, [
+    game,
+    simulation,
+    activeSymbol,
+    currentDateStr,
+    overview?.timezone,
+    timeframe,
+    snapshot.currentIndex,
+    loading,
+  ]);
+
+  const endingSimulation = playerBattle && game ? game.aiBenchmark : simulation;
 
   return (
     <div className="terminal-shell">
@@ -575,14 +785,34 @@ export const App: React.FC = () => {
         referenceClose={referenceClose}
         timeframe={timeframe}
         chartMode={chartMode}
-        simulatorOpen={simOpen}
+        simulatorOpen={rightDock === 'simulator'}
         hasSimulation={simulation !== null}
+        gameOpen={rightDock === 'game'}
+        hasGame={game !== null}
+        newsOpen={newsOpen}
         onSelectSymbol={loadSymbol}
         onChangeTimeframe={handleChangeTimeframe}
         onChangeChartMode={setChartMode}
         onOpenUpload={() => setUploadOpen(true)}
-        onToggleSimulator={() => setSimOpen((v) => !v)}
-        onOpenEnding={() => setEndingOpen(true)}
+        onToggleSimulator={() =>
+          setRightDock((d) => (d === 'simulator' ? 'none' : 'simulator'))
+        }
+        onToggleGame={() => setRightDock((d) => (d === 'game' ? 'none' : 'game'))}
+        onToggleNews={() => setNewsOpen((v) => !v)}
+        onOpenEnding={() => {
+          if (game) {
+            handleFinishBattle();
+          } else {
+            setEndingOpen(true);
+          }
+        }}
+      />
+
+      <NewsTickerBar
+        events={marketEvents}
+        currentDateStr={currentDateStr}
+        visible={newsOpen}
+        onClose={() => setNewsOpen(false)}
       />
 
       <div className="workspace-stage">
@@ -600,7 +830,7 @@ export const App: React.FC = () => {
         />
 
         <SimulatorPanel
-          open={simOpen}
+          open={rightDock === 'simulator'}
           tab={simTab}
           symbols={symbols}
           activeSymbol={activeSymbol}
@@ -616,7 +846,25 @@ export const App: React.FC = () => {
           onSelectHoldingSymbol={handleSelectHoldingSymbol}
           onOpenEnding={() => setEndingOpen(true)}
           onClearSimulation={handleClearSimulation}
-          onClose={() => setSimOpen(false)}
+          onClose={() => setRightDock('none')}
+        />
+
+        <GameModePanel
+          open={rightDock === 'game'}
+          loading={simLoading}
+          activeSymbol={activeSymbol}
+          activeSymbolName={overview?.name ?? activeSymbol}
+          startDate={startDate}
+          endDate={endDate}
+          currentDateStr={currentDateStr}
+          livePrice={displayBar?.close ?? null}
+          game={game}
+          onStartScenario={handleStartGameScenario}
+          onBuy={handleGameBuy}
+          onSell={handleGameSell}
+          onFinishBattle={handleFinishBattle}
+          onResetToLobby={handleResetGameLobby}
+          onClose={() => setRightDock('none')}
         />
       </div>
 
@@ -649,6 +897,7 @@ export const App: React.FC = () => {
         minDate={overview?.min_date ?? ''}
         maxDate={overview?.max_date ?? ''}
         currentDateStr={currentDateStr}
+        forceSpoilerHide={game !== null}
         onSelectDate={handleSelectDateOnMinimap}
       />
 
@@ -666,25 +915,35 @@ export const App: React.FC = () => {
         />
       )}
 
-      {endingOpen && simulation && (
+      {endingOpen && endingSimulation && (
         <EndingModal
-          simulation={simulation}
+          simulation={endingSimulation}
+          playerBattle={playerBattle}
           onReplayFromStart={() => {
             setEndingOpen(false);
-            const primarySymbol = simulation.allocations.some((a) => a.symbol === activeSymbol)
+            if (playerBattle && lastScenarioRef.current) {
+              handleStartGameScenario(lastScenarioRef.current);
+              return;
+            }
+            const primarySymbol = endingSimulation.allocations.some((a) => a.symbol === activeSymbol)
               ? activeSymbol
-              : simulation.allocations[0].symbol;
+              : endingSimulation.allocations[0].symbol;
             loadSymbolWithRange(
               primarySymbol,
-              simulation.effective_start_date,
-              simulation.effective_end_date,
+              endingSimulation.effective_start_date,
+              endingSimulation.effective_end_date,
               true
             );
           }}
           onEditStrategy={() => {
             setEndingOpen(false);
-            setSimOpen(true);
-            setSimTab('setup');
+            if (playerBattle) {
+              handleResetGameLobby();
+              setRightDock('game');
+            } else {
+              setRightDock('simulator');
+              setSimTab('setup');
+            }
           }}
           onClose={() => setEndingOpen(false)}
         />
