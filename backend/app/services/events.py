@@ -1,5 +1,42 @@
 # backend/app/services/events.py
-from app.models import MarketEvent
+import json
+from pathlib import Path
+from app.models import BriefingDetailResponse, MarketEvent
+
+_BRIEFINGS_PATH = Path(__file__).resolve().parents[1] / "data" / "briefings.json"
+_BRIEFINGS_CACHE: list[dict] | None = None
+
+
+def _load_briefings_raw() -> list[dict]:
+    global _BRIEFINGS_CACHE
+    if _BRIEFINGS_CACHE is not None:
+        return _BRIEFINGS_CACHE
+    if not _BRIEFINGS_PATH.exists():
+        _BRIEFINGS_CACHE = []
+        return _BRIEFINGS_CACHE
+    try:
+        _BRIEFINGS_CACHE = json.loads(_BRIEFINGS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        _BRIEFINGS_CACHE = []
+    return _BRIEFINGS_CACHE
+
+
+def get_briefing_detail(briefing_id: str) -> BriefingDetailResponse | None:
+    for item in _load_briefings_raw():
+        if item.get("id") == briefing_id:
+            return BriefingDetailResponse(
+                id=item["id"],
+                date=item["date"],
+                title=item["title"],
+                summary=item["summary"],
+                impact=item["impact"],
+                market=item["market"],
+                obsidian_uri=item.get("obsidian_uri"),
+                rel_path=item.get("rel_path"),
+                excerpt=item.get("excerpt", ""),
+            )
+    return None
+
 
 HISTORICAL_EVENTS: tuple[MarketEvent, ...] = (
     MarketEvent(
@@ -374,7 +411,7 @@ def get_market_events(
     end: str | None = None,
     market: str | None = None,
 ) -> list[MarketEvent]:
-    """Return curated historical events filtered by optional date range and market."""
+    """Return curated historical events + local stock briefings filtered by optional date range and market."""
     allowed_markets: set[str] | None = None
     if market:
         m = market.strip().upper()
@@ -383,8 +420,24 @@ def get_market_events(
         elif m == "GLOBAL":
             allowed_markets = {"GLOBAL"}
 
+    combined: list[MarketEvent] = list(HISTORICAL_EVENTS)
+    for item in _load_briefings_raw():
+        combined.append(
+            MarketEvent(
+                id=item.get("id"),
+                date=item["date"],
+                title=item["title"],
+                summary=item["summary"],
+                impact=item["impact"],
+                market=item["market"],
+                source_type="briefing",
+                obsidian_uri=item.get("obsidian_uri"),
+                rel_path=item.get("rel_path"),
+            )
+        )
+
     out: list[MarketEvent] = []
-    for ev in HISTORICAL_EVENTS:
+    for ev in combined:
         if start and ev.date < start:
             continue
         if end and ev.date > end:
@@ -392,4 +445,5 @@ def get_market_events(
         if allowed_markets is not None and ev.market not in allowed_markets:
             continue
         out.append(ev)
+    out.sort(key=lambda e: (e.date, 0 if e.source_type == "briefing" else 1))
     return out

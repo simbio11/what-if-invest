@@ -17,9 +17,13 @@ export const DEFAULT_STRATEGY_PARAMS: StrategyParams = {
     { drop_pct: 30, buy_ratio: 1.0 },
   ],
   dip_cooldown_days: 5,
+  dip_lookback_days: null,
+  dip_base_buy_ratio: 0.0,
   ma_window: 120,
   ma_above_mult: 0.5,
   ma_below_mult: 2.0,
+  ma_deep_drop_pct: 10.0,
+  ma_deep_cash_deploy_ratio: 0.0,
 };
 
 export interface LiveHudSnapshot {
@@ -62,15 +66,24 @@ export function formatSignedPct(val: number): string {
 }
 
 export function tradeReasonColor(reason: string): string {
+  if (reason === 'take_profit') return '#22c55e';
+  if (reason === 'stop_loss' || reason === 'rebalance_sell') return '#f43f5e';
+  if (reason === 'rebalance_buy') return '#06b6d4';
   if (reason.startsWith('dip_')) return '#f59e0b';
-  if (reason === 'ma_below') return '#a855f7';
+  if (reason === 'ma_below' || reason === 'ma_deep') return '#a855f7';
   if (reason === 'ma_above') return '#38bdf8';
   if (reason === 'lump_sum') return '#f97316';
   return '#10b981';
 }
 
 export function tradeReasonShort(reason: string): string {
+  if (reason === 'take_profit') return '익절';
+  if (reason === 'stop_loss') return '손절';
+  if (reason === 'rebalance_sell') return '리밸↓';
+  if (reason === 'rebalance_buy') return '리밸↑';
+  if (reason === 'dip_base') return '기본';
   if (reason.startsWith('dip_-')) return reason.slice('dip_'.length);
+  if (reason === 'ma_deep') return '과매도';
   if (reason === 'ma_below') return 'MA↓';
   if (reason === 'ma_above') return 'MA↑';
   if (reason === 'lump_sum') return '올인';
@@ -247,11 +260,13 @@ export function buildVisibleChartMarkers(
   return sortedTimes.map((time) => {
     const list = grouped.get(time)!;
     const last = list[list.length - 1];
-    const label = list.length > 1 ? `매수×${list.length}` : tradeReasonShort(last.reason);
+    const isSell = last.side === 'sell';
+    const label =
+      list.length > 1 ? `${isSell ? '체결' : '매수'}×${list.length}` : tradeReasonShort(last.reason);
     return {
       time: time as UTCTimestamp,
-      position: 'belowBar',
-      shape: 'arrowUp',
+      position: isSell ? 'aboveBar' : 'belowBar',
+      shape: isSell ? 'arrowDown' : 'arrowUp',
       color: tradeReasonColor(last.reason),
       text: label,
     };

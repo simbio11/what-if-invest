@@ -691,10 +691,12 @@ describe('Trading terminal components SSR markup', () => {
         onClose={() => {}}
       />
     );
-    expect(setupHtml).toContain('포트폴리오 비중');
+    expect(setupHtml).toContain('포트폴리오 종목 &amp; 비중');
     expect(setupHtml).toContain('시뮬레이션 리플레이 시작');
     expect(setupHtml).toContain('하락 분할매수');
     expect(setupHtml).toContain('이평선 가중 분할');
+    expect(setupHtml).toContain('고급 운용 설정');
+    expect(setupHtml).toContain('정기 리밸런싱');
 
     const liveHud = computeLiveHudSnapshot(sampleSim, '2008-09-02', '^GSPC', 1200);
     const hudHtml = renderToStaticMarkup(
@@ -737,25 +739,29 @@ describe('Trading terminal components SSR markup', () => {
     // Phase 3: NewsTickerBar strictly hides future events & GameModePanel + 5-way EndingModal
     const events: MarketEvent[] = [
       {
+        id: '2008-09-15-hist',
         date: '2008-09-15',
         title: '리먼 브라더스 파산 보호 신청',
         summary: '금융위기 본격화',
         impact: 'crash',
         market: 'GLOBAL',
+        source_type: 'historical',
       },
       {
+        id: '2020-03-09-hist',
         date: '2020-03-09',
         title: '코로나 패닉 서킷브레이커',
         summary: '미래 사건',
         impact: 'crash',
         market: 'GLOBAL',
+        source_type: 'historical',
       },
     ];
     expect(filterPassedEvents(events, '2008-09-20')).toHaveLength(1);
     const tickerHtml = renderToStaticMarkup(
       <NewsTickerBar
         events={events}
-        currentDateStr="2008-09-20"
+        currentDateStr="2008-09-15"
         visible={true}
         onClose={() => {}}
       />

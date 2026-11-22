@@ -57,6 +57,7 @@ export interface UploadResponse {
 
 export type StrategyType = 'dca' | 'lump_sum' | 'dip_buy' | 'ma_weighted';
 export type FrequencyType = 'daily' | 'weekly' | 'monthly';
+export type RebalanceFreqType = 'none' | 'monthly' | 'quarterly' | 'yearly';
 export type CurrencyType = 'KRW' | 'USD';
 export type EndingGrade = 'S' | 'A' | 'B' | 'C' | 'D';
 
@@ -73,9 +74,13 @@ export interface DipTier {
 export interface StrategyParams {
   dip_tiers: DipTier[];
   dip_cooldown_days: number;
+  dip_lookback_days?: number | null;
+  dip_base_buy_ratio?: number;
   ma_window: number;
   ma_above_mult: number;
   ma_below_mult: number;
+  ma_deep_drop_pct?: number;
+  ma_deep_cash_deploy_ratio?: number;
 }
 
 export interface SimulateRequest {
@@ -88,6 +93,13 @@ export interface SimulateRequest {
   frequency: FrequencyType;
   strategy: StrategyType;
   strategy_params: StrategyParams;
+  fee_bps?: number;
+  rebalance_freq?: RebalanceFreqType;
+  cash_interest_annual_pct?: number;
+  annual_contribution_growth_pct?: number;
+  take_profit_pct?: number | null;
+  take_profit_sell_ratio?: number;
+  stop_loss_pct?: number | null;
 }
 
 export interface ResolvedAllocation {
@@ -118,9 +130,11 @@ export interface TimelinePoint {
 export interface TradeRecord {
   date: string;
   symbol: string;
+  side?: 'buy' | 'sell';
   amount: number;
   price: number;
   shares: number;
+  fee?: number;
   reason: string;
   reason_label: string;
 }
@@ -136,6 +150,10 @@ export interface SimulationSummary {
   cagr_pct: number;
   max_drawdown_pct: number;
   buy_count: number;
+  sell_count?: number;
+  rebalance_count?: number;
+  total_fees_paid?: number;
+  total_interest_earned?: number;
   peak_date: string;
   peak_equity: number;
   trough_date: string;
@@ -181,13 +199,37 @@ export interface SimulateResponse {
 
 export type EventImpact = 'crash' | 'bull' | 'macro' | 'crisis';
 export type EventMarket = 'US' | 'KR' | 'GLOBAL';
+export type EventSourceType = 'historical' | 'briefing' | 'daily_pulse';
 
 export interface MarketEvent {
+  id?: string | null;
   date: string;
   title: string;
   summary: string;
   impact: EventImpact;
   market: EventMarket;
+  source_type?: EventSourceType;
+  obsidian_uri?: string | null;
+  rel_path?: string | null;
+}
+
+export interface BriefingDetailResponse {
+  id: string;
+  date: string;
+  title: string;
+  summary: string;
+  impact: EventImpact;
+  market: EventMarket;
+  obsidian_uri?: string | null;
+  rel_path?: string | null;
+  excerpt: string;
+}
+
+export interface SymbolSearchResult {
+  symbol: string;
+  name: string;
+  market: 'US' | 'KR';
+  category: string;
 }
 
 /** Structured error thrown when a backend REST API call returns a non-2xx response. */
@@ -312,5 +354,16 @@ export const apiClient = {
     const res = await fetch(`/api/events${qs ? `?${qs}` : ''}`);
     const body = await parseResponse<{ events: MarketEvent[] }>(res);
     return body.events;
+  },
+
+  async fetchBriefingDetail(id: string): Promise<BriefingDetailResponse> {
+    const res = await fetch(`/api/briefings/${encodeURIComponent(id)}`);
+    return parseResponse<BriefingDetailResponse>(res);
+  },
+
+  async searchSymbols(q: string): Promise<SymbolSearchResult[]> {
+    const res = await fetch(`/api/symbols/search?q=${encodeURIComponent(q)}`);
+    const body = await parseResponse<{ results: SymbolSearchResult[] }>(res);
+    return body.results;
   },
 };

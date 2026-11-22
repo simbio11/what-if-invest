@@ -10,6 +10,7 @@ from app.models import (
     EquityCurvePoint,
     FrequencyType,
     HoldingSnapshot,
+    RebalanceFreqType,
     ResolvedAllocation,
     SelectedStrategyResult,
     SimulateRequest,
@@ -54,6 +55,8 @@ def _reason_label(reason: str, ma_window: int) -> str:
         return "초기 시드 매수"
     if reason == "dca":
         return "정기 적립 매수"
+    if reason == "dip_base":
+        return "하이브리드 기본 적립"
     if reason == "lump_sum":
         return "거치식 일괄 매수"
     if reason.startswith("dip_-"):
@@ -63,6 +66,16 @@ def _reason_label(reason: str, ma_window: int) -> str:
         return f"{ma_window}일 이평선 위 축소 매수"
     if reason == "ma_below":
         return f"{ma_window}일 이평선 아래 집중 매수"
+    if reason == "ma_deep":
+        return f"{ma_window}일 이평선 과매도 추가 매수"
+    if reason == "rebalance_buy":
+        return "정기 리밸런싱 매수"
+    if reason == "rebalance_sell":
+        return "정기 리밸런싱 매도"
+    if reason == "take_profit":
+        return "목표 수익률 익절"
+    if reason == "stop_loss":
+        return "손절 기준 발동"
     return reason
 
 
@@ -87,6 +100,27 @@ def _build_recurring_indices(calendar: list[str], frequency: FrequencyType) -> s
         if cur_ym != prev_ym:
             indices.add(i)
             prev_ym = cur_ym
+    return indices
+
+
+def _build_rebalance_indices(calendar: list[str], rebalance_freq: RebalanceFreqType) -> set[int]:
+    if rebalance_freq == "none" or len(calendar) < 2:
+        return set()
+    indices: set[int] = set()
+    prev_y = int(calendar[0][:4])
+    prev_m = int(calendar[0][5:7])
+    prev_q = (prev_m - 1) // 3
+    for i in range(1, len(calendar)):
+        y = int(calendar[i][:4])
+        m = int(calendar[i][5:7])
+        q = (m - 1) // 3
+        if rebalance_freq == "monthly" and (y, m) != (prev_y, prev_m):
+            indices.add(i)
+        elif rebalance_freq == "quarterly" and (y, q) != (prev_y, prev_q):
+            indices.add(i)
+        elif rebalance_freq == "yearly" and y != prev_y:
+            indices.add(i)
+        prev_y, prev_m, prev_q = y, m, q
     return indices
 
 
@@ -164,6 +198,18 @@ class PortfolioSimulator:
             raise InvalidSimulationParamsError("정기 투입금은 0 이상의 숫자여야 합니다.")
         if req.initial_capital == 0 and req.recurring_amount == 0:
             raise InvalidSimulationParamsError("초기 자금과 정기 투입금 중 하나 이상은 0보다 커야 합니다.")
+        if not (0 <= req.fee_bps <= 500):
+            raise InvalidSimulationParamsError("수수료율은 0 ~ 500bps(5%) 사이여야 합니다.")
+        if not (0 <= req.cash_interest_annual_pct <= 20):
+            raise InvalidSimulationParamsError("대기 현금 연이율은 0 ~ 20% 사이여야 합니다.")
+        if not (0 <= req.annual_contribution_growth_pct <= 50):
+            raise InvalidSimulationParamsError("연간 적립 증액률은 0 ~ 50% 사이여야 합니다.")
+        if req.take_profit_pct is not None and not (1 <= req.take_profit_pct <= 2000):
+            raise InvalidSimulationParamsError("익절 기준은 1% ~ 2000% 사이여야 합니다.")
+        if not (0.05 <= req.take_profit_sell_ratio <= 1.0):
+            raise InvalidSimulationParamsError("익절 매도 비율은 5% ~ 100% 사이여야 합니다.")
+        if req.stop_loss_pct is not None and not (1 <= req.stop_loss_pct <= 95):
+            raise InvalidSimulationParamsError("손절 기준은 1% ~ 95% 사이여야 합니다.")
 
         params = req.strategy_params
         if not params.dip_tiers:
@@ -175,10 +221,16 @@ class PortfolioSimulator:
                 raise InvalidSimulationParamsError("하락 매수 비율은 0 초과 1 이하(100%)여야 합니다.")
         if params.dip_cooldown_days < 0 or params.dip_cooldown_days > 250:
             raise InvalidSimulationParamsError("하락 매수 쿨다운은 0~250거래일 사이여야 합니다.")
+        if params.dip_lookback_days is not None and not (5 <= params.dip_lookback_days <= 2500):
+            raise InvalidSimulationParamsError("고점 기준 기간은 5~2500거래일 사이여야 합니다.")
+        if not (0 <= params.dip_base_buy_ratio <= 0.95):
+            raise InvalidSimulationParamsError("하이브리드 기본 매수 비율은 0~95% 사이여야 합니다.")
         if params.ma_window < 2 or params.ma_window > 500:
             raise InvalidSimulationParamsError("이동평균 기간은 2~500일 사이여야 합니다.")
         if not (0 <= params.ma_above_mult <= 5.0) or not (0 <= params.ma_below_mult <= 10.0):
             raise InvalidSimulationParamsError("이평선 가중 배수가 허용 범위를 벗어났습니다.")
+        if not (0 <= params.ma_deep_cash_deploy_ratio <= 1.0):
+            raise InvalidSimulationParamsError("이평선 과매도 추가 투입 비율은 0~100% 사이여야 합니다.")
 
         return norm_allocs, params
 
@@ -237,7 +289,6 @@ class PortfolioSimulator:
             date_to_close = dict(zip(df["date"].astype(str), close_series.tolist()))
             date_to_sma = dict(zip(df["date"].astype(str), sma_series.tolist()))
 
-            # Seed prior close/sma before effective_start in case this symbol is closed on calendar[0]
             prior_df = df[df["date"] <= effective_start]
             if not prior_df.empty:
                 last_close = float(prior_df["close"].iloc[-1])
@@ -278,15 +329,17 @@ class PortfolioSimulator:
         self,
         strategy: StrategyType,
         market: _AlignedMarket,
-        initial_capital: float,
-        recurring_amount: float,
-        recurring_indices: set[int],
+        req: SimulateRequest,
+        recurring_amounts_by_idx: dict[int, float],
+        rebalance_indices: set[int],
         total_planned_capital: float,
         params: StrategyParams,
     ) -> _StrategyRun:
         symbols = [a.symbol for a in market.allocations]
         weights = {a.symbol: a.weight for a in market.allocations}
         sorted_tiers = sorted(params.dip_tiers, key=lambda t: t.drop_pct)
+        fee_rate = req.fee_bps / 10_000.0
+        daily_interest_rate = (req.cash_interest_annual_pct / 100.0) / 252.0
 
         shares: dict[str, float] = {s: 0.0 for s in symbols}
         cost_basis: dict[str, float] = {s: 0.0 for s in symbols}
@@ -295,13 +348,17 @@ class PortfolioSimulator:
 
         free_cash = 0.0
         total_deposited = 0.0
+        total_fees_paid = 0.0
+        total_interest_earned = 0.0
+        rebalance_count = 0
         trades: list[TradeRecord] = []
         timeline: list[TimelinePoint] = []
 
-        # Benchmark normalized portfolio index for dip_buy drawdown detection
         base_prices = {s: market.prices[s][0] for s in symbols}
+        index_history: list[float] = []
         index_peak = 1.0
         last_dip_day: int | None = None
+        last_tp_sl_day: int | None = None
 
         peak_equity = 0.0
         peak_date = market.calendar[0]
@@ -309,7 +366,7 @@ class PortfolioSimulator:
         trough_date = market.calendar[0]
 
         def execute_buy(day_idx: int, sym: str, amount: float, reason: str) -> None:
-            nonlocal free_cash
+            nonlocal free_cash, total_fees_paid
             if amount <= 1e-9:
                 return
             spend = min(amount, free_cash)
@@ -318,16 +375,21 @@ class PortfolioSimulator:
             free_cash -= spend
             if market.is_open[sym][day_idx]:
                 price = market.prices[sym][day_idx]
-                qty = spend / price
+                fee = spend * fee_rate
+                net_spend = max(0.0, spend - fee)
+                qty = net_spend / price
                 shares[sym] += qty
                 cost_basis[sym] += spend
+                total_fees_paid += fee
                 trades.append(
                     TradeRecord(
                         date=market.calendar[day_idx],
                         symbol=sym,
+                        side="buy",
                         amount=round(spend, 2),
                         price=round(price, 4),
                         shares=round(qty, 6),
+                        fee=round(fee, 2),
                         reason=reason,
                         reason_label=_reason_label(reason, params.ma_window),
                     )
@@ -336,38 +398,76 @@ class PortfolioSimulator:
                 pending_cash[sym] += spend
                 pending_reason[sym] = reason
 
+        def execute_sell_shares(day_idx: int, sym: str, qty_to_sell: float, reason: str) -> None:
+            nonlocal free_cash, total_fees_paid
+            qty = min(qty_to_sell, shares[sym])
+            if qty <= 1e-9 or not market.is_open[sym][day_idx]:
+                return
+            price = market.prices[sym][day_idx]
+            gross = qty * price
+            fee = gross * fee_rate
+            net_proceeds = max(0.0, gross - fee)
+            ratio = qty / shares[sym] if shares[sym] > 1e-9 else 1.0
+            cost_basis[sym] = max(0.0, cost_basis[sym] * (1.0 - ratio))
+            shares[sym] = max(0.0, shares[sym] - qty)
+            free_cash += net_proceeds
+            total_fees_paid += fee
+            trades.append(
+                TradeRecord(
+                    date=market.calendar[day_idx],
+                    symbol=sym,
+                    side="sell",
+                    amount=round(gross, 2),
+                    price=round(price, 4),
+                    shares=round(qty, 6),
+                    fee=round(fee, 2),
+                    reason=reason,
+                    reason_label=_reason_label(reason, params.ma_window),
+                )
+            )
+
         def flush_pending(day_idx: int) -> None:
+            nonlocal total_fees_paid
             for sym in symbols:
                 queued = pending_cash[sym]
                 if queued > 1e-9 and market.is_open[sym][day_idx]:
                     price = market.prices[sym][day_idx]
-                    qty = queued / price
+                    fee = queued * fee_rate
+                    net_spend = max(0.0, queued - fee)
+                    qty = net_spend / price
                     shares[sym] += qty
                     cost_basis[sym] += queued
+                    total_fees_paid += fee
                     pending_cash[sym] = 0.0
                     reason = pending_reason[sym]
                     trades.append(
                         TradeRecord(
                             date=market.calendar[day_idx],
                             symbol=sym,
+                            side="buy",
                             amount=round(queued, 2),
                             price=round(price, 4),
                             shares=round(qty, 6),
+                            fee=round(fee, 2),
                             reason=reason,
                             reason_label=_reason_label(reason, params.ma_window),
                         )
                     )
 
         for i, d_str in enumerate(market.calendar):
+            # Accrue daily CMA/MMF cash interest on idle cash
+            if i > 0 and daily_interest_rate > 0 and free_cash > 1e-6:
+                interest = free_cash * daily_interest_rate
+                free_cash += interest
+                total_interest_earned += interest
+
             flush_pending(i)
 
             # Determine deposit on day i
             if strategy == "lump_sum":
                 deposit = total_planned_capital if i == 0 else 0.0
             else:
-                deposit = (initial_capital if i == 0 else 0.0) + (
-                    recurring_amount if i in recurring_indices else 0.0
-                )
+                deposit = (req.initial_capital if i == 0 else 0.0) + recurring_amounts_by_idx.get(i, 0.0)
 
             if deposit > 0:
                 free_cash += deposit
@@ -380,14 +480,26 @@ class PortfolioSimulator:
                         execute_buy(i, sym, deposit * weights[sym], "lump_sum")
             elif strategy == "dca":
                 if deposit > 0:
-                    reason = "initial" if (i == 0 and initial_capital > 0) else "dca"
+                    reason = "initial" if (i == 0 and req.initial_capital > 0) else "dca"
                     for sym in symbols:
                         execute_buy(i, sym, deposit * weights[sym], reason)
             elif strategy == "dip_buy":
+                # Hybrid base buy on deposit days (0% = pure dip-buy, >0% = base DCA + dip dry-powder)
+                if deposit > 0 and params.dip_base_buy_ratio > 0:
+                    base_deploy = deposit * params.dip_base_buy_ratio
+                    for sym in symbols:
+                        execute_buy(i, sym, base_deploy * weights[sym], "dip_base")
+
                 idx_val = sum(weights[s] * (market.prices[s][i] / base_prices[s]) for s in symbols)
-                if idx_val > index_peak:
-                    index_peak = idx_val
-                idx_dd_pct = ((idx_val / index_peak) - 1.0) * 100.0 if index_peak > 0 else 0.0
+                index_history.append(idx_val)
+                if params.dip_lookback_days is not None:
+                    win_start = max(0, len(index_history) - params.dip_lookback_days)
+                    ref_peak = max(index_history[win_start:])
+                else:
+                    if idx_val > index_peak:
+                        index_peak = idx_val
+                    ref_peak = index_peak
+                idx_dd_pct = ((idx_val / ref_peak) - 1.0) * 100.0 if ref_peak > 0 else 0.0
 
                 cooldown_ok = last_dip_day is None or (i - last_dip_day) >= params.dip_cooldown_days
                 if free_cash > 1e-6 and cooldown_ok:
@@ -420,6 +532,62 @@ class PortfolioSimulator:
                             amt = desired[sym] * scale
                             if amt > 1e-9:
                                 execute_buy(i, sym, amt, reasons[sym])
+                # Deep oversold below MA extra dry-powder deployment
+                if params.ma_deep_cash_deploy_ratio > 0 and free_cash > 1e-6:
+                    deep_syms = [
+                        sym
+                        for sym in symbols
+                        if market.sma[sym][i] > 0
+                        and ((market.prices[sym][i] / market.sma[sym][i]) - 1.0) * 100.0
+                        <= -params.ma_deep_drop_pct
+                    ]
+                    if deep_syms and (last_dip_day is None or (i - last_dip_day) >= max(5, params.dip_cooldown_days)):
+                        deploy = free_cash * params.ma_deep_cash_deploy_ratio
+                        w_sum = sum(weights[s] for s in deep_syms)
+                        for sym in deep_syms:
+                            execute_buy(i, sym, deploy * (weights[sym] / w_sum), "ma_deep")
+                        last_dip_day = i
+
+            # Periodic portfolio rebalancing (for multi-asset portfolios)
+            if len(symbols) > 1 and i in rebalance_indices:
+                total_holdings = sum(shares[s] * market.prices[s][i] for s in symbols)
+                if total_holdings > 1e-6 and all(market.is_open[s][i] for s in symbols):
+                    rebalanced = False
+                    # First sell overweight positions
+                    for sym in symbols:
+                        cur_val = shares[sym] * market.prices[sym][i]
+                        target_val = total_holdings * weights[sym]
+                        diff = cur_val - target_val
+                        if diff > total_holdings * 0.01:
+                            execute_sell_shares(i, sym, diff / market.prices[sym][i], "rebalance_sell")
+                            rebalanced = True
+                    # Then buy underweight positions with raised proceeds
+                    for sym in symbols:
+                        cur_val = shares[sym] * market.prices[sym][i]
+                        target_val = total_holdings * weights[sym]
+                        deficit = target_val - cur_val
+                        if deficit > total_holdings * 0.01 and free_cash > 1e-6:
+                            execute_buy(i, sym, min(deficit, free_cash), "rebalance_buy")
+                            rebalanced = True
+                    if rebalanced:
+                        rebalance_count += 1
+
+            # Optional Take-Profit / Stop-Loss rules (with 20-day cooldown)
+            if (req.take_profit_pct is not None or req.stop_loss_pct is not None) and (
+                last_tp_sl_day is None or (i - last_tp_sl_day) >= 20
+            ):
+                tot_val = sum(shares[s] * market.prices[s][i] for s in symbols)
+                tot_cb = sum(cost_basis[s] for s in symbols)
+                if tot_cb > 1e-6 and tot_val > 1e-6:
+                    unrealized_pct = ((tot_val - tot_cb) / tot_cb) * 100.0
+                    if req.take_profit_pct is not None and unrealized_pct >= req.take_profit_pct:
+                        for sym in symbols:
+                            execute_sell_shares(i, sym, shares[sym] * req.take_profit_sell_ratio, "take_profit")
+                        last_tp_sl_day = i
+                    elif req.stop_loss_pct is not None and unrealized_pct <= -req.stop_loss_pct:
+                        for sym in symbols:
+                            execute_sell_shares(i, sym, shares[sym], "stop_loss")
+                        last_tp_sl_day = i
 
             # Daily valuation snapshot
             holdings: list[HoldingSnapshot] = []
@@ -479,6 +647,9 @@ class PortfolioSimulator:
         else:
             cagr_pct = -100.0
 
+        buy_count = sum(1 for t in trades if t.side == "buy")
+        sell_count = sum(1 for t in trades if t.side == "sell")
+
         summary = SimulationSummary(
             strategy=strategy,
             strategy_label=STRATEGY_LABELS[strategy],
@@ -489,7 +660,11 @@ class PortfolioSimulator:
             total_return_pct=total_return_pct,
             cagr_pct=cagr_pct,
             max_drawdown_pct=round(max_drawdown_pct, 2),
-            buy_count=len(trades),
+            buy_count=buy_count,
+            sell_count=sell_count,
+            rebalance_count=rebalance_count,
+            total_fees_paid=round(total_fees_paid, 2),
+            total_interest_earned=round(total_interest_earned, 2),
             peak_date=peak_date,
             peak_equity=round(peak_equity, 2),
             trough_date=trough_date,
@@ -556,7 +731,11 @@ class PortfolioSimulator:
         else:
             highlights.append(f"총 {summary.buy_count}회 기계적 분할 체결 완주")
         highlights.append(f"연평균 수익률(CAGR) {cagr:+.2f}% · 최대 낙폭(MDD) {mdd:.2f}%")
-        if cash_ratio >= 0.2:
+        if summary.rebalance_count > 0:
+            highlights.append(f"정기 리밸런싱 {summary.rebalance_count}회 실행")
+        if summary.total_interest_earned > 0:
+            highlights.append(f"대기 현금 CMA 이자 누적 +{summary.total_interest_earned:,.0f}")
+        elif cash_ratio >= 0.2:
             highlights.append(f"종료 시점 미투입 대기 현금 비중 {cash_ratio * 100:.1f}%")
         else:
             highlights.append(f"최고 평가 시점 {summary.peak_date} · 최저 낙폭 시점 {summary.trough_date}")
@@ -567,7 +746,17 @@ class PortfolioSimulator:
         norm_allocs, params = self._validate_request(req)
         market = self._align_market_data(norm_allocs, req.start_date, req.end_date, params.ma_window)
         recurring_indices = _build_recurring_indices(market.calendar, req.frequency)
-        total_planned_capital = req.initial_capital + req.recurring_amount * len(recurring_indices)
+        rebalance_indices = _build_rebalance_indices(market.calendar, req.rebalance_freq)
+
+        start_year = int(market.calendar[0][:4])
+        growth_rate = req.annual_contribution_growth_pct / 100.0
+        recurring_amounts_by_idx: dict[int, float] = {}
+        for idx in recurring_indices:
+            years_elapsed = max(0, int(market.calendar[idx][:4]) - start_year)
+            scaled = req.recurring_amount * ((1.0 + growth_rate) ** years_elapsed)
+            recurring_amounts_by_idx[idx] = scaled
+
+        total_planned_capital = req.initial_capital + sum(recurring_amounts_by_idx.values())
         if total_planned_capital <= 0:
             raise InvalidSimulationParamsError("선택한 기간 내 총 투입 예정금이 0입니다.")
 
@@ -576,9 +765,9 @@ class PortfolioSimulator:
             runs[strat] = self._run_strategy(
                 strategy=strat,
                 market=market,
-                initial_capital=req.initial_capital,
-                recurring_amount=req.recurring_amount,
-                recurring_indices=recurring_indices,
+                req=req,
+                recurring_amounts_by_idx=recurring_amounts_by_idx,
+                rebalance_indices=rebalance_indices,
                 total_planned_capital=total_planned_capital,
                 params=params,
             )

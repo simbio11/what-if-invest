@@ -3,23 +3,26 @@ from fastapi import APIRouter, File, Query, UploadFile
 from fastapi.responses import JSONResponse
 
 from app.models import (
+    BriefingDetailResponse,
     EventsResponse,
     OverviewResponse,
     ReplayBarsResponse,
     SimulateRequest,
     SimulateResponse,
+    SymbolSearchResponse,
     SymbolsResponse,
     UploadResponse,
 )
 from app.providers.local_file import LocalFileProvider, LocalFileValidationError
 from app.providers.presets import get_symbol_spec
-from app.services.events import get_market_events
+from app.services.events import get_briefing_detail, get_market_events
 from app.services.resolver import InvalidDateRangeError, MarketDataResolver, SymbolNotFoundError
 from app.services.simulator import (
     InvalidAllocationError,
     InvalidSimulationParamsError,
     PortfolioSimulator,
 )
+from app.services.symbol_search import search_popular_symbols
 
 
 def create_router(resolver: MarketDataResolver, local_provider: LocalFileProvider) -> APIRouter:
@@ -30,6 +33,10 @@ def create_router(resolver: MarketDataResolver, local_provider: LocalFileProvide
     @router.get("/symbols", response_model=SymbolsResponse)
     def get_symbols() -> SymbolsResponse:
         return SymbolsResponse(symbols=resolver.list_symbols())
+
+    @router.get("/symbols/search", response_model=SymbolSearchResponse)
+    def search_symbols(q: str = Query(default="")) -> SymbolSearchResponse:
+        return SymbolSearchResponse(results=search_popular_symbols(q))
 
     @router.get("/symbols/{symbol}/overview", response_model=OverviewResponse)
     def get_overview(symbol: str):
@@ -96,5 +103,12 @@ def create_router(resolver: MarketDataResolver, local_provider: LocalFileProvide
         market: str | None = Query(default=None),
     ) -> EventsResponse:
         return EventsResponse(events=get_market_events(start=start, end=end, market=market))
+
+    @router.get("/briefings/{briefing_id}", response_model=BriefingDetailResponse)
+    def get_briefing(briefing_id: str):
+        detail = get_briefing_detail(briefing_id)
+        if detail is None:
+            return JSONResponse(status_code=404, content={"detail": "브리핑 보고서를 찾을 수 없습니다.", "code": "NOT_FOUND"})
+        return detail
 
     return router

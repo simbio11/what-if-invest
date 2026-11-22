@@ -2,6 +2,7 @@ import { ApiHttpError, getDailyBarsForSymbol, type DailyBar, type WorkerEnv } fr
 
 type StrategyType = 'dca' | 'lump_sum' | 'dip_buy' | 'ma_weighted';
 type FrequencyType = 'daily' | 'weekly' | 'monthly';
+type RebalanceFreqType = 'none' | 'monthly' | 'quarterly' | 'yearly';
 type CurrencyType = 'KRW' | 'USD';
 type EndingGrade = 'S' | 'A' | 'B' | 'C' | 'D';
 
@@ -13,9 +14,13 @@ interface DipTier {
 interface StrategyParams {
   dip_tiers: DipTier[];
   dip_cooldown_days: number;
+  dip_lookback_days: number | null;
+  dip_base_buy_ratio: number;
   ma_window: number;
   ma_above_mult: number;
   ma_below_mult: number;
+  ma_deep_drop_pct: number;
+  ma_deep_cash_deploy_ratio: number;
 }
 
 export interface SimulateRequest {
@@ -28,6 +33,13 @@ export interface SimulateRequest {
   frequency?: FrequencyType;
   strategy?: StrategyType;
   strategy_params?: Partial<StrategyParams>;
+  fee_bps?: number;
+  rebalance_freq?: RebalanceFreqType;
+  cash_interest_annual_pct?: number;
+  annual_contribution_growth_pct?: number;
+  take_profit_pct?: number | null;
+  take_profit_sell_ratio?: number;
+  stop_loss_pct?: number | null;
 }
 
 const DEFAULT_PARAMS: StrategyParams = {
@@ -38,9 +50,13 @@ const DEFAULT_PARAMS: StrategyParams = {
     { drop_pct: 30, buy_ratio: 1.0 },
   ],
   dip_cooldown_days: 5,
+  dip_lookback_days: null,
+  dip_base_buy_ratio: 0.0,
   ma_window: 120,
   ma_above_mult: 0.5,
   ma_below_mult: 2.0,
+  ma_deep_drop_pct: 10.0,
+  ma_deep_cash_deploy_ratio: 0.0,
 };
 
 const STRATEGY_LABELS: Record<StrategyType, string> = {
@@ -55,11 +71,9 @@ const ALL_STRATEGIES: StrategyType[] = ['dca', 'lump_sum', 'dip_buy', 'ma_weight
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
-
 function round4(n: number): number {
   return Math.round(n * 10000) / 10000;
 }
-
 function round6(n: number): number {
   return Math.round(n * 1e6) / 1e6;
 }
@@ -100,13 +114,39 @@ function buildRecurringIndices(calendar: string[], frequency: FrequencyType): Se
   return out;
 }
 
+function buildRebalanceIndices(calendar: string[], freq: RebalanceFreqType): Set<number> {
+  if (freq === 'none' || calendar.length < 2) return new Set();
+  const out = new Set<number>();
+  let prevY = Number(calendar[0].slice(0, 4));
+  let prevM = Number(calendar[0].slice(5, 7));
+  let prevQ = Math.floor((prevM - 1) / 3);
+  for (let i = 1; i < calendar.length; i += 1) {
+    const y = Number(calendar[i].slice(0, 4));
+    const m = Number(calendar[i].slice(5, 7));
+    const q = Math.floor((m - 1) / 3);
+    if (freq === 'monthly' && (y !== prevY || m !== prevM)) out.add(i);
+    else if (freq === 'quarterly' && (y !== prevY || q !== prevQ)) out.add(i);
+    else if (freq === 'yearly' && y !== prevY) out.add(i);
+    prevY = y;
+    prevM = m;
+    prevQ = q;
+  }
+  return out;
+}
+
 function reasonLabel(reason: string, maWindow: number): string {
   if (reason === 'initial') return '초기 시드 매수';
   if (reason === 'dca') return '정기 적립 매수';
+  if (reason === 'dip_base') return '하이브리드 기본 적립';
   if (reason === 'lump_sum') return '거치식 일괄 매수';
   if (reason.startsWith('dip_-')) return `고점 -${reason.slice(5)} 하락 분할매수`;
   if (reason === 'ma_above') return `${maWindow}일 이평선 위 축소 매수`;
   if (reason === 'ma_below') return `${maWindow}일 이평선 아래 집중 매수`;
+  if (reason === 'ma_deep') return `${maWindow}일 이평선 과매도 추가 매수`;
+  if (reason === 'rebalance_buy') return '정기 리밸런싱 매수';
+  if (reason === 'rebalance_sell') return '정기 리밸런싱 매도';
+  if (reason === 'take_profit') return '목표 수익률 익절';
+  if (reason === 'stop_loss') return '손절 기준 발동';
   return reason;
 }
 
@@ -174,8 +214,20 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
   const recurringAmount = req.recurring_amount ?? 1_000_000;
   const frequency: FrequencyType = req.frequency ?? 'monthly';
   const selectedStrategy: StrategyType = req.strategy ?? 'dca';
+  const feeBps = Math.max(0, Math.min(500, req.fee_bps ?? 0));
+  const rebalanceFreq: RebalanceFreqType = req.rebalance_freq ?? 'none';
+  const cashInterestPct = Math.max(0, Math.min(20, req.cash_interest_annual_pct ?? 0));
+  const annualGrowthPct = Math.max(0, Math.min(50, req.annual_contribution_growth_pct ?? 0));
+  const takeProfitPct = req.take_profit_pct ?? null;
+  const takeProfitSellRatio = Math.max(0.05, Math.min(1, req.take_profit_sell_ratio ?? 0.5));
+  const stopLossPct = req.stop_loss_pct ?? null;
 
-  if (!Number.isFinite(initialCapital) || initialCapital < 0 || !Number.isFinite(recurringAmount) || recurringAmount < 0) {
+  if (
+    !Number.isFinite(initialCapital) ||
+    initialCapital < 0 ||
+    !Number.isFinite(recurringAmount) ||
+    recurringAmount < 0
+  ) {
     throw new ApiHttpError(400, 'INVALID_SIMULATION_PARAMS', '투자 금액은 0 이상의 숫자여야 합니다.');
   }
   if (initialCapital === 0 && recurringAmount === 0) {
@@ -191,12 +243,21 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
       ? req.strategy_params.dip_tiers
       : DEFAULT_PARAMS.dip_tiers,
     dip_cooldown_days: req.strategy_params?.dip_cooldown_days ?? DEFAULT_PARAMS.dip_cooldown_days,
+    dip_lookback_days: req.strategy_params?.dip_lookback_days ?? DEFAULT_PARAMS.dip_lookback_days,
+    dip_base_buy_ratio: Math.max(
+      0,
+      Math.min(0.95, req.strategy_params?.dip_base_buy_ratio ?? DEFAULT_PARAMS.dip_base_buy_ratio)
+    ),
     ma_window: req.strategy_params?.ma_window ?? DEFAULT_PARAMS.ma_window,
     ma_above_mult: req.strategy_params?.ma_above_mult ?? DEFAULT_PARAMS.ma_above_mult,
     ma_below_mult: req.strategy_params?.ma_below_mult ?? DEFAULT_PARAMS.ma_below_mult,
+    ma_deep_drop_pct: req.strategy_params?.ma_deep_drop_pct ?? DEFAULT_PARAMS.ma_deep_drop_pct,
+    ma_deep_cash_deploy_ratio: Math.max(
+      0,
+      Math.min(1, req.strategy_params?.ma_deep_cash_deploy_ratio ?? DEFAULT_PARAMS.ma_deep_cash_deploy_ratio)
+    ),
   };
 
-  // Load constituent daily bars in parallel
   const loaded = await Promise.all(
     normAllocs.map(async (a) => {
       const { spec, bars } = await getDailyBarsForSymbol(env, a.symbol);
@@ -234,7 +295,6 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
     throw new ApiHttpError(400, 'INVALID_DATE_RANGE', '지정한 기간에 최소 2거래일 이상의 데이터가 필요합니다.');
   }
 
-  // Align prices, open flags, and warmed-up rolling SMA
   const prices = new Map<string, number[]>();
   const isOpen = new Map<string, boolean[]>();
   const smaMap = new Map<string, number[]>();
@@ -291,7 +351,19 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
   }
 
   const recurringIndices = buildRecurringIndices(calendar, frequency);
-  const totalPlannedCapital = initialCapital + recurringAmount * recurringIndices.size;
+  const rebalanceIndices = buildRebalanceIndices(calendar, rebalanceFreq);
+  const startYear = Number(calendar[0].slice(0, 4));
+  const growthRate = annualGrowthPct / 100;
+  const recurringByIdx = new Map<number, number>();
+  let totalRecurring = 0;
+  for (const idx of recurringIndices) {
+    const yrs = Math.max(0, Number(calendar[idx].slice(0, 4)) - startYear);
+    const amt = recurringAmount * Math.pow(1 + growthRate, yrs);
+    recurringByIdx.set(idx, amt);
+    totalRecurring += amt;
+  }
+
+  const totalPlannedCapital = initialCapital + totalRecurring;
   if (totalPlannedCapital <= 0) {
     throw new ApiHttpError(400, 'INVALID_SIMULATION_PARAMS', '선택한 기간 내 총 투입 예정금이 0입니다.');
   }
@@ -300,6 +372,8 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
   const symbols = resolvedAllocs.map((a) => a.symbol);
   const weights = new Map(resolvedAllocs.map((a) => [a.symbol, a.weight]));
   const basePrices = new Map(symbols.map((s) => [s, prices.get(s)![0]]));
+  const feeRate = feeBps / 10_000;
+  const dailyInterestRate = cashInterestPct / 100 / 252;
 
   const runOne = (strategy: StrategyType) => {
     const shares = new Map(symbols.map((s) => [s, 0]));
@@ -309,8 +383,13 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
 
     let freeCash = 0;
     let totalDeposited = 0;
+    let totalFeesPaid = 0;
+    let totalInterestEarned = 0;
+    let rebalanceCount = 0;
+    const indexHistory: number[] = [];
     let indexPeak = 1.0;
     let lastDipDay: number | null = null;
+    let lastTpSlDay: number | null = null;
     let peakEquity = 0;
     let peakDate = calendar[0];
     let maxDrawdownPct = 0;
@@ -319,9 +398,11 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
     const trades: Array<{
       date: string;
       symbol: string;
+      side: 'buy' | 'sell';
       amount: number;
       price: number;
       shares: number;
+      fee: number;
       reason: string;
       reason_label: string;
     }> = [];
@@ -350,15 +431,20 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
       freeCash -= spend;
       if (isOpen.get(sym)![dayIdx]) {
         const px = prices.get(sym)![dayIdx];
-        const qty = spend / px;
+        const fee = spend * feeRate;
+        const net = Math.max(0, spend - fee);
+        const qty = net / px;
         shares.set(sym, shares.get(sym)! + qty);
         costBasis.set(sym, costBasis.get(sym)! + spend);
+        totalFeesPaid += fee;
         trades.push({
           date: calendar[dayIdx],
           symbol: sym,
+          side: 'buy',
           amount: round2(spend),
           price: round4(px),
           shares: round6(qty),
+          fee: round2(fee),
           reason,
           reason_label: reasonLabel(reason, params.ma_window),
         });
@@ -368,23 +454,58 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
       }
     };
 
+    const executeSellShares = (dayIdx: number, sym: string, qtyToSell: number, reason: string) => {
+      const curSh = shares.get(sym)!;
+      const qty = Math.min(qtyToSell, curSh);
+      if (qty <= 1e-9 || !isOpen.get(sym)![dayIdx]) return;
+      const px = prices.get(sym)![dayIdx];
+      const gross = qty * px;
+      const fee = gross * feeRate;
+      const net = Math.max(0, gross - fee);
+      const ratio = curSh > 1e-9 ? qty / curSh : 1;
+      costBasis.set(sym, Math.max(0, costBasis.get(sym)! * (1 - ratio)));
+      shares.set(sym, Math.max(0, curSh - qty));
+      freeCash += net;
+      totalFeesPaid += fee;
+      trades.push({
+        date: calendar[dayIdx],
+        symbol: sym,
+        side: 'sell',
+        amount: round2(gross),
+        price: round4(px),
+        shares: round6(qty),
+        fee: round2(fee),
+        reason,
+        reason_label: reasonLabel(reason, params.ma_window),
+      });
+    };
+
     for (let i = 0; i < calendar.length; i += 1) {
-      // Flush pending holiday orders
+      if (i > 0 && dailyInterestRate > 0 && freeCash > 1e-6) {
+        const interest = freeCash * dailyInterestRate;
+        freeCash += interest;
+        totalInterestEarned += interest;
+      }
+
       for (const sym of symbols) {
         const q = pendingCash.get(sym)!;
         if (q > 1e-9 && isOpen.get(sym)![i]) {
           const px = prices.get(sym)![i];
-          const qty = q / px;
+          const fee = q * feeRate;
+          const qty = Math.max(0, q - fee) / px;
           shares.set(sym, shares.get(sym)! + qty);
           costBasis.set(sym, costBasis.get(sym)! + q);
+          totalFeesPaid += fee;
           pendingCash.set(sym, 0);
           const r = pendingReason.get(sym)!;
           trades.push({
             date: calendar[i],
             symbol: sym,
+            side: 'buy',
             amount: round2(q),
             price: round4(px),
             shares: round6(qty),
+            fee: round2(fee),
             reason: r,
             reason_label: reasonLabel(r, params.ma_window),
           });
@@ -396,7 +517,7 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
           ? i === 0
             ? totalPlannedCapital
             : 0
-          : (i === 0 ? initialCapital : 0) + (recurringIndices.has(i) ? recurringAmount : 0);
+          : (i === 0 ? initialCapital : 0) + (recurringByIdx.get(i) ?? 0);
 
       if (deposit > 0) {
         freeCash += deposit;
@@ -409,12 +530,27 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
         const r = i === 0 && initialCapital > 0 ? 'initial' : 'dca';
         for (const sym of symbols) executeBuy(i, sym, deposit * weights.get(sym)!, r);
       } else if (strategy === 'dip_buy') {
+        if (deposit > 0 && params.dip_base_buy_ratio > 0) {
+          const baseDeploy = deposit * params.dip_base_buy_ratio;
+          for (const sym of symbols) executeBuy(i, sym, baseDeploy * weights.get(sym)!, 'dip_base');
+        }
         let idxVal = 0;
         for (const sym of symbols) {
           idxVal += weights.get(sym)! * (prices.get(sym)![i] / basePrices.get(sym)!);
         }
-        if (idxVal > indexPeak) indexPeak = idxVal;
-        const dd = indexPeak > 0 ? (idxVal / indexPeak - 1) * 100 : 0;
+        indexHistory.push(idxVal);
+        let refPeak: number;
+        if (params.dip_lookback_days !== null) {
+          const startLook = Math.max(0, indexHistory.length - params.dip_lookback_days);
+          refPeak = 0;
+          for (let k = startLook; k < indexHistory.length; k += 1) {
+            if (indexHistory[k] > refPeak) refPeak = indexHistory[k];
+          }
+        } else {
+          if (idxVal > indexPeak) indexPeak = idxVal;
+          refPeak = indexPeak;
+        }
+        const dd = refPeak > 0 ? (idxVal / refPeak - 1) * 100 : 0;
         const cooldownOk = lastDipDay === null || i - lastDipDay >= params.dip_cooldown_days;
         if (freeCash > 1e-6 && cooldownOk) {
           let triggered: DipTier | null = null;
@@ -428,29 +564,85 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
             lastDipDay = i;
           }
         }
-      } else if (strategy === 'ma_weighted' && deposit > 0 && freeCash > 1e-9) {
-        const desired = new Map<string, number>();
-        const reasons = new Map<string, string>();
-        let totalDesired = 0;
-        for (const sym of symbols) {
-          const base = deposit * weights.get(sym)!;
-          if (prices.get(sym)![i] >= smaMap.get(sym)![i]) {
-            const d = base * params.ma_above_mult;
-            desired.set(sym, d);
-            reasons.set(sym, 'ma_above');
-            totalDesired += d;
-          } else {
-            const d = base * params.ma_below_mult;
-            desired.set(sym, d);
-            reasons.set(sym, 'ma_below');
-            totalDesired += d;
+      } else if (strategy === 'ma_weighted') {
+        if (deposit > 0 && freeCash > 1e-9) {
+          const desired = new Map<string, number>();
+          const reasons = new Map<string, string>();
+          let totalDesired = 0;
+          for (const sym of symbols) {
+            const base = deposit * weights.get(sym)!;
+            if (prices.get(sym)![i] >= smaMap.get(sym)![i]) {
+              const d = base * params.ma_above_mult;
+              desired.set(sym, d);
+              reasons.set(sym, 'ma_above');
+              totalDesired += d;
+            } else {
+              const d = base * params.ma_below_mult;
+              desired.set(sym, d);
+              reasons.set(sym, 'ma_below');
+              totalDesired += d;
+            }
+          }
+          if (totalDesired > 1e-9) {
+            const scale = Math.min(1, freeCash / totalDesired);
+            for (const sym of symbols) {
+              const amt = desired.get(sym)! * scale;
+              if (amt > 1e-9) executeBuy(i, sym, amt, reasons.get(sym)!);
+            }
           }
         }
-        if (totalDesired > 1e-9) {
-          const scale = Math.min(1, freeCash / totalDesired);
+        if (params.ma_deep_cash_deploy_ratio > 0 && freeCash > 1e-6) {
+          const deepSyms = symbols.filter((sym) => {
+            const sma = smaMap.get(sym)![i];
+            return sma > 0 && (prices.get(sym)![i] / sma - 1) * 100 <= -params.ma_deep_drop_pct;
+          });
+          if (deepSyms.length > 0 && (lastDipDay === null || i - lastDipDay >= Math.max(5, params.dip_cooldown_days))) {
+            const deploy = freeCash * params.ma_deep_cash_deploy_ratio;
+            const dwSum = deepSyms.reduce((acc, s) => acc + weights.get(s)!, 0);
+            for (const sym of deepSyms) {
+              executeBuy(i, sym, deploy * (weights.get(sym)! / dwSum), 'ma_deep');
+            }
+            lastDipDay = i;
+          }
+        }
+      }
+
+      if (symbols.length > 1 && rebalanceIndices.has(i)) {
+        const allOpen = symbols.every((s) => isOpen.get(s)![i]);
+        const totH = symbols.reduce((acc, s) => acc + shares.get(s)! * prices.get(s)![i], 0);
+        if (allOpen && totH > 1e-6) {
+          let rebalanced = false;
           for (const sym of symbols) {
-            const amt = desired.get(sym)! * scale;
-            if (amt > 1e-9) executeBuy(i, sym, amt, reasons.get(sym)!);
+            const cur = shares.get(sym)! * prices.get(sym)![i];
+            const target = totH * weights.get(sym)!;
+            if (cur - target > totH * 0.01) {
+              executeSellShares(i, sym, (cur - target) / prices.get(sym)![i], 'rebalance_sell');
+              rebalanced = true;
+            }
+          }
+          for (const sym of symbols) {
+            const cur = shares.get(sym)! * prices.get(sym)![i];
+            const target = totH * weights.get(sym)!;
+            if (target - cur > totH * 0.01 && freeCash > 1e-6) {
+              executeBuy(i, sym, Math.min(target - cur, freeCash), 'rebalance_buy');
+              rebalanced = true;
+            }
+          }
+          if (rebalanced) rebalanceCount += 1;
+        }
+      }
+
+      if ((takeProfitPct !== null || stopLossPct !== null) && (lastTpSlDay === null || i - lastTpSlDay >= 20)) {
+        const totVal = symbols.reduce((acc, s) => acc + shares.get(s)! * prices.get(s)![i], 0);
+        const totCb = symbols.reduce((acc, s) => acc + costBasis.get(s)!, 0);
+        if (totCb > 1e-6 && totVal > 1e-6) {
+          const uPct = ((totVal - totCb) / totCb) * 100;
+          if (takeProfitPct !== null && uPct >= takeProfitPct) {
+            for (const sym of symbols) executeSellShares(i, sym, shares.get(sym)! * takeProfitSellRatio, 'take_profit');
+            lastTpSlDay = i;
+          } else if (stopLossPct !== null && uPct <= -stopLossPct) {
+            for (const sym of symbols) executeSellShares(i, sym, shares.get(sym)!, 'stop_loss');
+            lastTpSlDay = i;
           }
         }
       }
@@ -514,6 +706,9 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
         ? round2((Math.pow(finalPt.equity / deposited, 1 / years) - 1) * 100)
         : -100;
 
+    const buyCount = trades.filter((t) => t.side === 'buy').length;
+    const sellCount = trades.filter((t) => t.side === 'sell').length;
+
     return {
       summary: {
         strategy,
@@ -525,7 +720,11 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
         total_return_pct: totalReturnPct,
         cagr_pct: cagrPct,
         max_drawdown_pct: round2(maxDrawdownPct),
-        buy_count: trades.length,
+        buy_count: buyCount,
+        sell_count: sellCount,
+        rebalance_count: rebalanceCount,
+        total_fees_paid: round2(totalFeesPaid),
+        total_interest_earned: round2(totalInterestEarned),
         peak_date: peakDate,
         peak_equity: round2(peakEquity),
         trough_date: troughDate,
@@ -597,11 +796,16 @@ export async function runSimulation(env: WorkerEnv, req: SimulateRequest) {
   highlights.push(
     `연평균 수익률(CAGR) ${s.cagr_pct >= 0 ? '+' : ''}${s.cagr_pct.toFixed(2)}% · 최대 낙폭(MDD) ${s.max_drawdown_pct.toFixed(2)}%`
   );
-  highlights.push(
-    cashRatio >= 0.2
-      ? `종료 시점 미투입 대기 현금 비중 ${(cashRatio * 100).toFixed(1)}%`
-      : `최고 평가 시점 ${s.peak_date} · 최저 낙폭 시점 ${s.trough_date}`
-  );
+  if (s.rebalance_count > 0) highlights.push(`정기 리밸런싱 ${s.rebalance_count}회 실행`);
+  if (s.total_interest_earned > 0) {
+    highlights.push(`대기 현금 이자 누적 +${Math.round(s.total_interest_earned).toLocaleString()}`);
+  } else {
+    highlights.push(
+      cashRatio >= 0.2
+        ? `종료 시점 미투입 대기 현금 비중 ${(cashRatio * 100).toFixed(1)}%`
+        : `최고 평가 시점 ${s.peak_date} · 최저 낙폭 시점 ${s.trough_date}`
+    );
+  }
 
   return {
     currency,

@@ -1,4 +1,4 @@
-import { getMarketEvents } from './events';
+import { getBriefingDetail, getMarketEvents } from './events';
 import {
   ApiHttpError,
   getOverviewResponse,
@@ -8,6 +8,7 @@ import {
   type WorkerEnv,
 } from './marketData';
 import { runSimulation, type SimulateRequest } from './simulator';
+import { searchSymbols } from './symbolSearch';
 
 function jsonRes(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -37,11 +38,28 @@ export default {
         return jsonRes(listSymbolsResponse());
       }
 
+      if (request.method === 'GET' && path === '/api/symbols/search') {
+        const q = url.searchParams.get('q') ?? '';
+        const results = await searchSymbols(q);
+        return jsonRes({ results });
+      }
+
       if (request.method === 'GET' && path === '/api/events') {
         const start = url.searchParams.get('start');
         const end = url.searchParams.get('end');
         const market = url.searchParams.get('market');
-        return jsonRes({ events: getMarketEvents(start, end, market) });
+        const events = await getMarketEvents(env, start, end, market);
+        return jsonRes({ events });
+      }
+
+      const briefingMatch = path.match(/^\/api\/briefings\/([^/]+)$/);
+      if (request.method === 'GET' && briefingMatch) {
+        const id = decodeURIComponent(briefingMatch[1]);
+        const detail = await getBriefingDetail(env, id);
+        if (!detail) {
+          throw new ApiHttpError(404, 'NOT_FOUND', '브리핑 보고서를 찾을 수 없습니다.');
+        }
+        return jsonRes(detail);
       }
 
       if (request.method === 'POST' && path === '/api/simulate') {

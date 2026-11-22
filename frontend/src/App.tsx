@@ -810,6 +810,9 @@ export const App: React.FC = () => {
 
       <NewsTickerBar
         events={marketEvents}
+        overviewBars={overview?.bars ?? []}
+        symbolName={overview?.name ?? activeSymbol}
+        market={overview?.market ?? 'US'}
         currentDateStr={currentDateStr}
         visible={newsOpen}
         onClose={() => setNewsOpen(false)}

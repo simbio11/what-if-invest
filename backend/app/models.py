@@ -89,6 +89,7 @@ class ApiError(BaseModel):
 
 StrategyType = Literal["dca", "lump_sum", "dip_buy", "ma_weighted"]
 FrequencyType = Literal["daily", "weekly", "monthly"]
+RebalanceFreqType = Literal["none", "monthly", "quarterly", "yearly"]
 CurrencyType = Literal["KRW", "USD"]
 EndingGrade = Literal["S", "A", "B", "C", "D"]
 
@@ -111,9 +112,13 @@ class StrategyParams(BaseModel):
         DipTier(drop_pct=30.0, buy_ratio=1.0),
     ]
     dip_cooldown_days: int = 5
+    dip_lookback_days: int | None = None
+    dip_base_buy_ratio: float = 0.0
     ma_window: int = 120
     ma_above_mult: float = 0.5
     ma_below_mult: float = 2.0
+    ma_deep_drop_pct: float = 10.0
+    ma_deep_cash_deploy_ratio: float = 0.0
 
 
 class SimulateRequest(BaseModel):
@@ -126,6 +131,13 @@ class SimulateRequest(BaseModel):
     frequency: FrequencyType = "monthly"
     strategy: StrategyType = "dca"
     strategy_params: StrategyParams = StrategyParams()
+    fee_bps: float = 0.0
+    rebalance_freq: RebalanceFreqType = "none"
+    cash_interest_annual_pct: float = 0.0
+    annual_contribution_growth_pct: float = 0.0
+    take_profit_pct: float | None = None
+    take_profit_sell_ratio: float = 0.5
+    stop_loss_pct: float | None = None
 
 
 class ResolvedAllocation(BaseModel):
@@ -156,9 +168,11 @@ class TimelinePoint(BaseModel):
 class TradeRecord(BaseModel):
     date: str
     symbol: str
+    side: Literal["buy", "sell"] = "buy"
     amount: float
     price: float
     shares: float
+    fee: float = 0.0
     reason: str
     reason_label: str
 
@@ -174,6 +188,10 @@ class SimulationSummary(BaseModel):
     cagr_pct: float
     max_drawdown_pct: float
     buy_count: int
+    sell_count: int = 0
+    rebalance_count: int = 0
+    total_fees_paid: float = 0.0
+    total_interest_earned: float = 0.0
     peak_date: str
     peak_equity: float
     trough_date: str
@@ -217,21 +235,49 @@ class SimulateResponse(BaseModel):
     comparisons: list[StrategyComparisonItem]
 
 
-# ==================== Phase 3: Historical Market Events ====================
+# ==================== Phase 3: Historical Market Events & Search ====================
 
 EventImpact = Literal["crash", "bull", "macro", "crisis"]
 EventMarket = Literal["US", "KR", "GLOBAL"]
+EventSourceType = Literal["historical", "briefing"]
 
 
 class MarketEvent(BaseModel):
+    id: str | None = None
     date: str
     title: str
     summary: str
     impact: EventImpact
     market: EventMarket
+    source_type: EventSourceType = "historical"
+    obsidian_uri: str | None = None
+    rel_path: str | None = None
+
+
+class BriefingDetailResponse(BaseModel):
+    id: str
+    date: str
+    title: str
+    summary: str
+    impact: EventImpact
+    market: EventMarket
+    obsidian_uri: str | None = None
+    rel_path: str | None = None
+    excerpt: str
 
 
 class EventsResponse(BaseModel):
     events: list[MarketEvent]
+
+
+class SymbolSearchResult(BaseModel):
+    symbol: str
+    name: str
+    market: Literal["US", "KR"]
+    category: str = "주식"
+
+
+class SymbolSearchResponse(BaseModel):
+    results: list[SymbolSearchResult]
 
 

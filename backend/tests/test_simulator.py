@@ -296,3 +296,47 @@ def test_validation_errors(tmp_path: Path):
                 end_date=dates[-1],
             )
         )
+
+
+def test_advanced_options_fees_interest_rebalancing_and_hybrid_dip(tmp_path: Path):
+    dates = _make_business_dates("2020-01-02", 90)
+    # Asset A surges, Asset B stays flat -> triggers rebalancing and take-profit
+    closes_a = [100.0 + i * 2.5 for i in range(90)]
+    closes_b = [100.0 for _ in range(90)]
+    sim = _build_simulator(
+        tmp_path,
+        {
+            "^GSPC": _df_from_closes(dates, closes_a),
+            "^IXIC": _df_from_closes(dates, closes_b),
+        },
+    )
+
+    res = sim.simulate(
+        SimulateRequest(
+            allocations=[
+                AllocationItem(symbol="^GSPC", weight=0.5),
+                AllocationItem(symbol="^IXIC", weight=0.5),
+            ],
+            start_date=dates[0],
+            end_date=dates[-1],
+            currency="KRW",
+            initial_capital=1_000_000,
+            recurring_amount=500_000,
+            frequency="monthly",
+            strategy="dip_buy",
+            strategy_params=StrategyParams(dip_base_buy_ratio=0.3, dip_lookback_days=20),
+            fee_bps=10.0,
+            rebalance_freq="monthly",
+            cash_interest_annual_pct=3.6,
+            annual_contribution_growth_pct=5.0,
+            take_profit_pct=40.0,
+            take_profit_sell_ratio=0.5,
+        )
+    )
+
+    s = res.selected.summary
+    assert s.total_fees_paid > 0
+    assert s.total_interest_earned > 0
+    assert s.buy_count > 0  # hybrid base buy invested 30% even without crash
+    assert any(t.reason == "dip_base" for t in res.selected.trades)
+    assert s.rebalance_count >= 1 or s.sell_count >= 1

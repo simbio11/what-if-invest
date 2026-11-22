@@ -1,12 +1,56 @@
+import type { WorkerEnv } from './marketData';
+
 export type EventImpact = 'crash' | 'bull' | 'macro' | 'crisis';
 export type EventMarket = 'US' | 'KR' | 'GLOBAL';
+export type EventSourceType = 'historical' | 'briefing';
 
 export interface MarketEvent {
+  id?: string | null;
   date: string;
   title: string;
   summary: string;
   impact: EventImpact;
   market: EventMarket;
+  source_type?: EventSourceType;
+  obsidian_uri?: string | null;
+  rel_path?: string | null;
+}
+
+export interface BriefingRecord {
+  id: string;
+  date: string;
+  kind: 'morning' | 'preview';
+  title: string;
+  summary: string;
+  impact: EventImpact;
+  market: EventMarket;
+  source_type: 'briefing';
+  obsidian_uri?: string | null;
+  rel_path?: string | null;
+  excerpt: string;
+}
+
+let briefingsCache: BriefingRecord[] | null = null;
+
+async function loadBriefings(env: WorkerEnv): Promise<BriefingRecord[]> {
+  if (briefingsCache !== null) return briefingsCache;
+  try {
+    const res = await env.ASSETS.fetch(new Request('https://assets.local/seed-data/briefings.json'));
+    if (!res.ok) {
+      briefingsCache = [];
+      return briefingsCache;
+    }
+    briefingsCache = (await res.json()) as BriefingRecord[];
+    return briefingsCache;
+  } catch {
+    briefingsCache = [];
+    return briefingsCache;
+  }
+}
+
+export async function getBriefingDetail(env: WorkerEnv, id: string): Promise<BriefingRecord | null> {
+  const list = await loadBriefings(env);
+  return list.find((b) => b.id === id) ?? null;
 }
 
 export const HISTORICAL_EVENTS: MarketEvent[] = [
@@ -376,21 +420,46 @@ export const HISTORICAL_EVENTS: MarketEvent[] = [
   }
 ];
 
-export function getMarketEvents(
+export async function getMarketEvents(
+  env: WorkerEnv,
   start?: string | null,
   end?: string | null,
   market?: string | null
-): MarketEvent[] {
+): Promise<MarketEvent[]> {
   let allowed: Set<string> | null = null;
   if (market) {
     const m = market.trim().toUpperCase();
     if (m === 'US' || m === 'KR') allowed = new Set([m, 'GLOBAL']);
     else if (m === 'GLOBAL') allowed = new Set(['GLOBAL']);
   }
-  return HISTORICAL_EVENTS.filter((ev) => {
-    if (start && ev.date < start) return false;
-    if (end && ev.date > end) return false;
-    if (allowed && !allowed.has(ev.market)) return false;
-    return true;
-  });
+
+  const briefings = await loadBriefings(env);
+  const combined: MarketEvent[] = [
+    ...HISTORICAL_EVENTS.map((e) => ({ ...e, source_type: 'historical' as const })),
+    ...briefings.map((b) => ({
+      id: b.id,
+      date: b.date,
+      title: b.title,
+      summary: b.summary,
+      impact: b.impact,
+      market: b.market,
+      source_type: 'briefing' as const,
+      obsidian_uri: b.obsidian_uri ?? null,
+      rel_path: b.rel_path ?? null,
+    })),
+  ];
+
+  return combined
+    .filter((ev) => {
+      if (start && ev.date < start) return false;
+      if (end && ev.date > end) return false;
+      if (allowed && !allowed.has(ev.market)) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+      const sa = a.source_type === 'briefing' ? 0 : 1;
+      const sb = b.source_type === 'briefing' ? 0 : 1;
+      return sa - sb;
+    });
 }
