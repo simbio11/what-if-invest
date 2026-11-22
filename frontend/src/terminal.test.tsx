@@ -1,7 +1,15 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
-import { App, createRequestGuard, epochToDateStr, resolveDefaultStartDate } from './App';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  App,
+  createRequestGuard,
+  epochToDateStr,
+  resolveDefaultStartDate,
+  runAtomicRangeLoad,
+  runAtomicSymbolLoad,
+} from './App';
+import { ReplayEngine } from './engine/replayEngine';
 import { MainReplayChart, toCandlestickPoint, toLinePoint } from './components/MainReplayChart';
 import {
   OverviewMinimap,
@@ -169,6 +177,238 @@ describe('Trading terminal pure helpers', () => {
     const req3 = guard.next();
     expect(guard.isCurrent(pageReqFor2)).toBe(false);
     expect(guard.isCurrent(req3)).toBe(true);
+  });
+
+  it('commits symbol and range transitions atomically and preserves prior state on failure', async () => {
+    const guard = createRequestGuard();
+    const engine = new ReplayEngine();
+
+    const gspcOverview: OverviewResponse = {
+      symbol: '^GSPC',
+      name: 'S&P 500',
+      market: 'US',
+      timezone: 'America/New_York',
+      min_date: '2000-01-03',
+      max_date: '2024-01-05',
+      bars: SAMPLE_DAILY_BARS,
+      coverage: [],
+      notice: null,
+    };
+    const ks11Overview: OverviewResponse = {
+      symbol: '^KS11',
+      name: 'KOSPI',
+      market: 'KR',
+      timezone: 'Asia/Seoul',
+      min_date: '2015-01-02',
+      max_date: '2024-01-05',
+      bars: SAMPLE_DAILY_BARS,
+      coverage: [],
+      notice: null,
+    };
+    const gspcBars: ReplayBar[] = [
+      { ...SAMPLE_BAR, isContext: true },
+      { ...SAMPLE_BAR, time: SAMPLE_BAR.time + 3600, close: 4760, isContext: false },
+    ];
+
+    const state = {
+      activeSymbol: '^GSPC',
+      overview: gspcOverview as OverviewResponse | null,
+      overviewRef: gspcOverview as OverviewResponse | null,
+      startDate: '2008-09-01',
+      endDate: '2024-01-05',
+      rangeRef: { symbol: '^GSPC', start: '2008-09-01', end: '2024-01-05' },
+      nextCursorRef: 'cursor-gspc' as string | null,
+      loading: false,
+      errors: [] as unknown[],
+    };
+    engine.load(gspcBars, true);
+
+    // 1) Switching to ^KS11 fails at fetchReplayBars AFTER fetchOverview resolves:
+    //    must revert activeSymbol to ^GSPC and keep overview/dates/rangeRef/nextCursorRef/engine intact.
+    const okSwitch = await runAtomicSymbolLoad('^KS11', {
+      guard,
+      fetchOverview: vi.fn().mockResolvedValue(ks11Overview),
+      fetchReplayBars: vi.fn().mockRejectedValue(new Error('503 replay error')),
+      setLoading: (v) => {
+        state.loading = v;
+      },
+      onStart: (sym) => {
+        state.activeSymbol = sym;
+        engine.pause();
+      },
+      onCommit: (ov, start, end, res) => {
+        state.overviewRef = ov;
+        state.overview = ov;
+        state.activeSymbol = ov.symbol;
+        state.startDate = start;
+        state.endDate = end;
+        state.rangeRef = { symbol: ov.symbol, start, end };
+        state.nextCursorRef = res.next_cursor;
+        engine.load(res.bars, res.has_more);
+      },
+      onRollback: (err) => {
+        state.activeSymbol = state.overviewRef?.symbol ?? state.activeSymbol;
+        state.errors.push(err);
+      },
+    });
+
+    expect(okSwitch).toBe(false);
+    expect(state.loading).toBe(false);
+    expect(state.activeSymbol).toBe('^GSPC');
+    expect(state.overview?.symbol).toBe('^GSPC');
+    expect(state.overviewRef?.symbol).toBe('^GSPC');
+    expect(state.startDate).toBe('2008-09-01');
+    expect(state.endDate).toBe('2024-01-05');
+    expect(state.rangeRef).toEqual({ symbol: '^GSPC', start: '2008-09-01', end: '2024-01-05' });
+    expect(state.nextCursorRef).toBe('cursor-gspc');
+    expect(engine.getSnapshot().totalLoaded).toBe(2);
+    expect(state.errors).toHaveLength(1);
+
+    // 2) Minimap/range change failure must NOT mutate startDate, endDate, rangeRef, or nextCursorRef
+    const okRangeFail = await runAtomicRangeLoad(
+      { symbol: '^GSPC', start: '2020-01-02', end: '2020-01-06', autoStart: true },
+      {
+        guard,
+        fetchReplayBars: vi.fn().mockRejectedValue(new Error('network error')),
+        setLoading: (v) => {
+          state.loading = v;
+        },
+        onCommit: (res) => {
+          state.startDate = '2020-01-02';
+          state.endDate = '2020-01-06';
+          state.rangeRef = { symbol: '^GSPC', start: '2020-01-02', end: '2020-01-06' };
+          state.nextCursorRef = res.next_cursor;
+          engine.load(res.bars, res.has_more);
+        },
+        onError: (err) => state.errors.push(err),
+      }
+    );
+
+    expect(okRangeFail).toBe(false);
+    expect(state.startDate).toBe('2008-09-01');
+    expect(state.endDate).toBe('2024-01-05');
+    expect(state.rangeRef).toEqual({ symbol: '^GSPC', start: '2008-09-01', end: '2024-01-05' });
+    expect(state.nextCursorRef).toBe('cursor-gspc');
+    expect(state.errors).toHaveLength(2);
+
+    // 3) Successful range load commits atomically
+    const newRangeBars: ReplayBar[] = [
+      { ...SAMPLE_BAR, time: SAMPLE_BAR.time + 7200, isContext: true },
+      { ...SAMPLE_BAR, time: SAMPLE_BAR.time + 10800, isContext: false },
+      { ...SAMPLE_BAR, time: SAMPLE_BAR.time + 14400, isContext: false },
+    ];
+    const okRangeSuccess = await runAtomicRangeLoad(
+      { symbol: '^GSPC', start: '2020-01-02', end: '2020-01-06', autoStart: false },
+      {
+        guard,
+        fetchReplayBars: vi.fn().mockResolvedValue({
+          symbol: '^GSPC',
+          timezone: 'America/New_York',
+          replay_start_time: newRangeBars[1].time,
+          bars: newRangeBars,
+          next_cursor: 'cursor-new',
+          has_more: false,
+        }),
+        setLoading: (v) => {
+          state.loading = v;
+        },
+        onCommit: (res) => {
+          state.startDate = '2020-01-02';
+          state.endDate = '2020-01-06';
+          state.rangeRef = { symbol: '^GSPC', start: '2020-01-02', end: '2020-01-06' };
+          state.nextCursorRef = res.next_cursor;
+          engine.load(res.bars, res.has_more);
+        },
+        onError: (err) => state.errors.push(err),
+      }
+    );
+
+    expect(okRangeSuccess).toBe(true);
+    expect(state.startDate).toBe('2020-01-02');
+    expect(state.endDate).toBe('2020-01-06');
+    expect(state.rangeRef).toEqual({ symbol: '^GSPC', start: '2020-01-02', end: '2020-01-06' });
+    expect(state.nextCursorRef).toBe('cursor-new');
+    expect(engine.getSnapshot().totalLoaded).toBe(3);
+
+    // 4) Successful symbol switch holds overview/range/cursor untouched until fetchReplayBars resolves
+    let resolveReplay!: (val: {
+      symbol: string;
+      timezone: string;
+      replay_start_time: number | null;
+      bars: ReplayBar[];
+      next_cursor: string | null;
+      has_more: boolean;
+    }) => void;
+    const deferredReplay = new Promise<{
+      symbol: string;
+      timezone: string;
+      replay_start_time: number | null;
+      bars: ReplayBar[];
+      next_cursor: string | null;
+      has_more: boolean;
+    }>((resolve) => {
+      resolveReplay = resolve;
+    });
+    const ks11Bars: ReplayBar[] = [
+      { ...SAMPLE_BAR, time: SAMPLE_BAR.time + 18000, close: 2600, isContext: true },
+      { ...SAMPLE_BAR, time: SAMPLE_BAR.time + 21600, close: 2610, isContext: false },
+    ];
+    const symbolLoadPromise = runAtomicSymbolLoad('^KS11', {
+      guard,
+      fetchOverview: vi.fn().mockResolvedValue(ks11Overview),
+      fetchReplayBars: vi.fn().mockReturnValue(deferredReplay),
+      setLoading: (v) => {
+        state.loading = v;
+      },
+      onStart: (sym) => {
+        state.activeSymbol = sym;
+        engine.pause();
+      },
+      onCommit: (ov, start, end, res) => {
+        state.overviewRef = ov;
+        state.overview = ov;
+        state.activeSymbol = ov.symbol;
+        state.startDate = start;
+        state.endDate = end;
+        state.rangeRef = { symbol: ov.symbol, start, end };
+        state.nextCursorRef = res.next_cursor;
+        engine.load(res.bars, res.has_more);
+      },
+      onRollback: (err) => {
+        state.activeSymbol = state.overviewRef?.symbol ?? state.activeSymbol;
+        state.errors.push(err);
+      },
+    });
+
+    // Wait one microtask tick for fetchOverview to finish while fetchReplayBars is still pending
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(state.overview?.symbol).toBe('^GSPC');
+    expect(state.overviewRef?.symbol).toBe('^GSPC');
+    expect(state.startDate).toBe('2020-01-02');
+    expect(state.endDate).toBe('2020-01-06');
+    expect(state.rangeRef).toEqual({ symbol: '^GSPC', start: '2020-01-02', end: '2020-01-06' });
+    expect(state.nextCursorRef).toBe('cursor-new');
+
+    resolveReplay({
+      symbol: '^KS11',
+      timezone: 'Asia/Seoul',
+      replay_start_time: ks11Bars[1].time,
+      bars: ks11Bars,
+      next_cursor: 'cursor-ks11',
+      has_more: true,
+    });
+    const okSwitchSuccess = await symbolLoadPromise;
+    expect(okSwitchSuccess).toBe(true);
+    expect(state.activeSymbol).toBe('^KS11');
+    expect(state.overview?.symbol).toBe('^KS11');
+    expect(state.overviewRef?.symbol).toBe('^KS11');
+    expect(state.startDate).toBe('2020-01-06');
+    expect(state.endDate).toBe('2024-01-05');
+    expect(state.rangeRef).toEqual({ symbol: '^KS11', start: '2020-01-06', end: '2024-01-05' });
+    expect(state.nextCursorRef).toBe('cursor-ks11');
+    expect(engine.getSnapshot().totalLoaded).toBe(2);
+    expect(engine.getSnapshot().hasMore).toBe(true);
   });
 });
 

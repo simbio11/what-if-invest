@@ -1,3 +1,4 @@
+import logging
 import lzma
 import struct
 from datetime import datetime, timezone
@@ -7,6 +8,15 @@ import pandas as pd
 from app.providers.stooq import StooqProvider
 from app.providers.dukascopy import DukascopyProvider
 from app.providers.yahoo import YahooProvider
+
+
+def _make_bi5_month(year: int, month: int, hour_utc: int = 15) -> bytes:
+    month_start = datetime(year, month, 1, 0, 0, tzinfo=timezone.utc)
+    day = 3 if month == 1 else 2  # weekday for 2024-01-03, 2024-02-02, 2011-09-02, etc.
+    ts = datetime(year, month, day, hour_utc, 0, tzinfo=timezone.utc)
+    offset = int((ts - month_start).total_seconds())
+    raw = struct.pack(">5If", offset, 4700_000, 4710_000, 4695_000, 4715_000, 12.5)
+    return lzma.compress(raw)
 
 
 def test_stooq_parses_daily_csv(monkeypatch):
@@ -112,3 +122,173 @@ def test_yahoo_fetch_hourly_recent_emits_exact_utc_epoch_seconds(monkeypatch):
     assert str(df["time"].dtype) == "int64"
     assert list(df["time"]) == [expected_t0, expected_t1]
     assert list(df["date"]) == ["2024-01-02", "2024-01-02"]
+
+
+def test_dukascopy_decode_preserves_close_without_swapping_when_raw_high_lt_low():
+    # Regression test: raw (open, close, low, high) where f4 < f3 must NOT swap h and c.
+    # f1=4700 (open), f2=4710 (close), f3=4695 (low), f4=4690 (< low)
+    raw = struct.pack(">5If", 3600, 4700_000, 4710_000, 4695_000, 4690_000, 5.0)
+    compressed = lzma.compress(raw)
+
+    df = DukascopyProvider().decode_bi5_hourly(compressed, year=2024, month=1, point_scale=1000.0)
+    assert len(df) == 1
+    assert float(df.iloc[0]["open"]) == 4700.0
+    assert float(df.iloc[0]["close"]) == 4710.0
+    assert float(df.iloc[0]["high"]) == 4710.0
+    assert float(df.iloc[0]["low"]) == 4690.0
+
+
+def test_dukascopy_503_aborts_immediately_discards_partial_year_and_activates_cooldown(
+    monkeypatch, caplog
+):
+    from app.providers import dukascopy as dukascopy_mod
+
+    calls: list[str] = []
+    timeouts: list[object] = []
+    month1_payload = _make_bi5_month(2024, 1, hour_utc=15)
+
+    class FakeClient:
+        def __init__(self, timeout=None, headers=None):
+            timeouts.append(timeout)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url: str):
+            calls.append(url)
+            if "/2024/00/" in url:
+                return httpx.Response(200, content=month1_payload, request=httpx.Request("GET", url))
+            return httpx.Response(503, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    now_clock = [1000.0]
+    monkeypatch.setattr(dukascopy_mod.time, "monotonic", lambda: now_clock[0])
+
+    provider = DukascopyProvider(timeout_sec=8.0, cooldown_sec=120.0)
+    with caplog.at_level(logging.WARNING):
+        df = provider.fetch_hourly_year("USA500IDXUSD", year=2024)
+
+    # Month 1 succeeded (00) and Month 2 returned 503 (01): must abort immediately,
+    # NOT loop months 3..12, and NOT return partial year from Month 1.
+    assert df.empty
+    assert len(calls) == 2
+    assert isinstance(timeouts[0], httpx.Timeout)
+    assert timeouts[0].read == 4.0
+    assert timeouts[0].connect == 3.0
+    assert any("503" in rec.message or "USA500IDXUSD" in rec.message for rec in caplog.records)
+
+    # Cooldown active for 120s -> subsequent call returns empty without making HTTP calls
+    now_clock[0] = 1050.0
+    df2 = provider.fetch_hourly_year("USA500IDXUSD", year=2024)
+    assert df2.empty
+    assert len(calls) == 2
+
+
+def test_dukascopy_timeout_aborts_immediately_and_activates_cooldown(monkeypatch, caplog):
+    from app.providers import dukascopy as dukascopy_mod
+
+    calls: list[str] = []
+
+    class FakeClient:
+        def __init__(self, timeout=None, headers=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url: str):
+            calls.append(url)
+            raise httpx.ReadTimeout("timed out", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    now_clock = [2000.0]
+    monkeypatch.setattr(dukascopy_mod.time, "monotonic", lambda: now_clock[0])
+
+    provider = DukascopyProvider(timeout_sec=8.0, cooldown_sec=120.0)
+    with caplog.at_level(logging.WARNING):
+        df = provider.fetch_hourly_year("USA500IDXUSD", year=2024)
+
+    assert df.empty
+    assert len(calls) == 1
+    assert any("USA500IDXUSD" in rec.message for rec in caplog.records)
+
+    # Cooldown skips subsequent call
+    now_clock[0] = 2010.0
+    assert provider.fetch_hourly_year("USA500IDXUSD", year=2024).empty
+    assert len(calls) == 1
+
+
+def test_dukascopy_deadline_exceeded_aborts_partial_year_and_activates_cooldown(monkeypatch, caplog):
+    from app.providers import dukascopy as dukascopy_mod
+
+    calls: list[str] = []
+    month1_payload = _make_bi5_month(2024, 1, hour_utc=15)
+    now_clock = [3000.0]
+
+    class FakeClient:
+        def __init__(self, timeout=None, headers=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url: str):
+            calls.append(url)
+            # Simulate month 1 taking 11 seconds (exceeding max(timeout_sec, 10.0))
+            now_clock[0] += 11.0
+            return httpx.Response(200, content=month1_payload, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    monkeypatch.setattr(dukascopy_mod.time, "monotonic", lambda: now_clock[0])
+
+    provider = DukascopyProvider(timeout_sec=8.0, cooldown_sec=120.0)
+    with caplog.at_level(logging.WARNING):
+        df = provider.fetch_hourly_year("USA500IDXUSD", year=2024)
+
+    assert df.empty
+    assert len(calls) == 1
+    assert any("deadline" in rec.message.lower() or "USA500IDXUSD" in rec.message for rec in caplog.records)
+
+    now_clock[0] += 5.0
+    assert provider.fetch_hourly_year("USA500IDXUSD", year=2024).empty
+    assert len(calls) == 1
+
+
+def test_dukascopy_404_on_early_months_continues_fetching_later_months(monkeypatch):
+    calls: list[str] = []
+    # 2011-09-02 is a Friday; 15:00 UTC = 11:00 EDT (regular US hours)
+    sept_payload = _make_bi5_month(2011, 9, hour_utc=15)
+
+    class FakeClient:
+        def __init__(self, timeout=None, headers=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url: str):
+            calls.append(url)
+            if "/2011/08/" in url:
+                return httpx.Response(200, content=sept_payload, request=httpx.Request("GET", url))
+            return httpx.Response(404, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+
+    provider = DukascopyProvider()
+    df = provider.fetch_hourly_year("USA500IDXUSD", year=2011)
+
+    assert len(calls) == 12
+    assert len(df) == 1
+    assert list(df["date"]) == ["2011-09-02"]

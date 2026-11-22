@@ -3,6 +3,7 @@ import {
   apiClient,
   ApiClientError,
   type OverviewResponse,
+  type ReplayBarsResponse,
   type SymbolInfo,
 } from './api/client';
 import { MainReplayChart, type MainReplayChartHandle } from './components/MainReplayChart';
@@ -47,6 +48,88 @@ export function createRequestGuard(): RequestGuard {
   };
 }
 
+/** Fetches replay bars for a date range and commits state only after resolution while current. */
+export async function runAtomicRangeLoad(
+  params: { symbol: string; start: string; end: string; autoStart: boolean },
+  deps: {
+    guard: RequestGuard;
+    fetchReplayBars: typeof apiClient.fetchReplayBars;
+    setLoading: (loading: boolean) => void;
+    onCommit: (res: ReplayBarsResponse) => void;
+    onError: (err: unknown) => void;
+  }
+): Promise<boolean> {
+  const reqId = deps.guard.next();
+  deps.setLoading(true);
+  try {
+    const res = await deps.fetchReplayBars({
+      symbol: params.symbol,
+      start: params.start,
+      end: params.end,
+      contextDays: 60,
+      limitBars: 1500,
+    });
+    if (!deps.guard.isCurrent(reqId)) return false;
+    deps.onCommit(res);
+    return true;
+  } catch (err) {
+    if (!deps.guard.isCurrent(reqId)) return false;
+    deps.onError(err);
+    return false;
+  } finally {
+    if (deps.guard.isCurrent(reqId)) {
+      deps.setLoading(false);
+    }
+  }
+}
+
+/** Fetches overview and initial replay bars before committing symbol state, rolling back on failure. */
+export async function runAtomicSymbolLoad(
+  symbol: string,
+  deps: {
+    guard: RequestGuard;
+    fetchOverview: typeof apiClient.fetchOverview;
+    fetchReplayBars: typeof apiClient.fetchReplayBars;
+    setLoading: (loading: boolean) => void;
+    onStart: (symbol: string) => void;
+    onCommit: (
+      ov: OverviewResponse,
+      start: string,
+      end: string,
+      res: ReplayBarsResponse
+    ) => void;
+    onRollback: (err: unknown) => void;
+  }
+): Promise<boolean> {
+  const reqId = deps.guard.next();
+  deps.setLoading(true);
+  deps.onStart(symbol);
+  try {
+    const ov = await deps.fetchOverview(symbol);
+    if (!deps.guard.isCurrent(reqId)) return false;
+    const defaultStart = resolveDefaultStartDate(ov);
+    const defaultEnd = ov.max_date;
+    const res = await deps.fetchReplayBars({
+      symbol: ov.symbol,
+      start: defaultStart,
+      end: defaultEnd,
+      contextDays: 60,
+      limitBars: 1500,
+    });
+    if (!deps.guard.isCurrent(reqId)) return false;
+    deps.onCommit(ov, defaultStart, defaultEnd, res);
+    return true;
+  } catch (err) {
+    if (!deps.guard.isCurrent(reqId)) return false;
+    deps.onRollback(err);
+    return false;
+  } finally {
+    if (deps.guard.isCurrent(reqId)) {
+      deps.setLoading(false);
+    }
+  }
+}
+
 export const App: React.FC = () => {
   const [symbols, setSymbols] = useState<SymbolInfo[]>([]);
   const [activeSymbol, setActiveSymbol] = useState<string>('^GSPC');
@@ -76,6 +159,7 @@ export const App: React.FC = () => {
   const overviewRef = useRef<OverviewResponse | null>(null);
   const nextCursorRef = useRef<string | null>(null);
   const rangeRef = useRef({ symbol: '^GSPC', start: '', end: '' });
+  const playbackEpochRef = useRef<number>(0);
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((text: string, isError = false) => {
@@ -97,78 +181,81 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const loadReplayRange = useCallback(
-    async (
+  const commitReplayBars = useCallback(
+    (
       symbol: string,
       start: string,
       end: string,
-      autoStart: boolean,
-      existingRequestId?: number
+      res: ReplayBarsResponse,
+      autoStart: boolean
     ) => {
-      const reqId = existingRequestId ?? requestGuardRef.current.next();
-      setLoading(true);
       rangeRef.current = { symbol, start, end };
-      nextCursorRef.current = null;
-      try {
-        const res = await apiClient.fetchReplayBars({
-          symbol,
-          start,
-          end,
-          contextDays: 60,
-          limitBars: 1500,
-        });
-        if (!requestGuardRef.current.isCurrent(reqId)) return;
-        nextCursorRef.current = res.next_cursor;
-        engine.load(res.bars, res.has_more);
-        const visible = engine.getVisibleBars();
-        setReferenceClose(visible.length > 0 ? visible[visible.length - 1].close : null);
-        chartRef.current?.setBars(visible);
-        if (autoStart) {
-          engine.play();
-        }
-      } catch (err) {
-        if (!requestGuardRef.current.isCurrent(reqId)) return;
-        showToast(
-          err instanceof ApiClientError ? err.message : '리플레이 데이터를 불러오지 못했습니다.',
-          true
-        );
-      } finally {
-        if (requestGuardRef.current.isCurrent(reqId)) {
-          setLoading(false);
-        }
+      nextCursorRef.current = res.next_cursor;
+      playbackEpochRef.current += 1;
+      engine.load(res.bars, res.has_more);
+      const visible = engine.getVisibleBars();
+      setActiveSymbol(symbol);
+      setStartDate(start);
+      setEndDate(end);
+      setReferenceClose(visible.length > 0 ? visible[visible.length - 1].close : null);
+      chartRef.current?.setBars(visible);
+      if (autoStart) {
+        engine.play();
       }
     },
-    [engine, showToast]
+    [engine]
+  );
+
+  const loadReplayRange = useCallback(
+    async (symbol: string, start: string, end: string, autoStart: boolean) => {
+      await runAtomicRangeLoad(
+        { symbol, start, end, autoStart },
+        {
+          guard: requestGuardRef.current,
+          fetchReplayBars: apiClient.fetchReplayBars,
+          setLoading,
+          onCommit: (res) => commitReplayBars(symbol, start, end, res, autoStart),
+          onError: (err) => {
+            showToast(
+              err instanceof ApiClientError
+                ? err.message
+                : '리플레이 데이터를 불러오지 못했습니다.',
+              true
+            );
+          },
+        }
+      );
+    },
+    [commitReplayBars, showToast]
   );
 
   const loadSymbol = useCallback(
     async (symbol: string) => {
-      const reqId = requestGuardRef.current.next();
-      setLoading(true);
-      setActiveSymbol(symbol);
-      engine.pause();
-      nextCursorRef.current = null;
-      try {
-        const ov = await apiClient.fetchOverview(symbol);
-        if (!requestGuardRef.current.isCurrent(reqId)) return;
-        overviewRef.current = ov;
-        setOverview(ov);
-        if (ov.notice) showToast(ov.notice);
-        const defaultStart = resolveDefaultStartDate(ov);
-        setStartDate(defaultStart);
-        setEndDate(ov.max_date);
-        await loadReplayRange(ov.symbol, defaultStart, ov.max_date, false, reqId);
-      } catch (err) {
-        if (!requestGuardRef.current.isCurrent(reqId)) return;
-        setActiveSymbol((prev) => overviewRef.current?.symbol ?? prev);
-        showToast(err instanceof ApiClientError ? err.message : '심볼을 불러오지 못했습니다.', true);
-      } finally {
-        if (requestGuardRef.current.isCurrent(reqId)) {
-          setLoading(false);
-        }
-      }
+      await runAtomicSymbolLoad(symbol, {
+        guard: requestGuardRef.current,
+        fetchOverview: apiClient.fetchOverview,
+        fetchReplayBars: apiClient.fetchReplayBars,
+        setLoading,
+        onStart: (sym) => {
+          setActiveSymbol(sym);
+          engine.pause();
+        },
+        onCommit: (ov, start, end, res) => {
+          overviewRef.current = ov;
+          setOverview(ov);
+          if (ov.notice) showToast(ov.notice);
+          commitReplayBars(ov.symbol, start, end, res, false);
+        },
+        onRollback: (err) => {
+          setActiveSymbol((prev) => overviewRef.current?.symbol ?? prev);
+          showToast(
+            err instanceof ApiClientError ? err.message : '심볼을 불러오지 못했습니다.',
+            true
+          );
+        },
+      });
     },
-    [engine, loadReplayRange, showToast]
+    [commitReplayBars, engine, showToast]
   );
 
   useEffect(() => {
@@ -186,6 +273,7 @@ export const App: React.FC = () => {
         const cursor = nextCursorRef.current;
         if (!cursor) return;
         const reqId = requestGuardRef.current.current();
+        const epoch = playbackEpochRef.current;
         const { symbol, start, end } = rangeRef.current;
         try {
           const next = await apiClient.fetchReplayBars({
@@ -195,11 +283,16 @@ export const App: React.FC = () => {
             cursor,
             limitBars: 1500,
           });
-          if (!requestGuardRef.current.isCurrent(reqId)) return;
+          if (!requestGuardRef.current.isCurrent(reqId) || playbackEpochRef.current !== epoch) {
+            return;
+          }
           nextCursorRef.current = next.next_cursor;
           engine.appendBars(next.bars, next.has_more);
         } catch {
-          if (!requestGuardRef.current.isCurrent(reqId)) return;
+          if (!requestGuardRef.current.isCurrent(reqId) || playbackEpochRef.current !== epoch) {
+            return;
+          }
+          engine.failPrefetch();
           showToast('다음 구간 데이터를 불러오지 못했습니다.', true);
         }
       },
@@ -262,18 +355,12 @@ export const App: React.FC = () => {
   const handleSelectDateOnMinimap = (clickedDate: string) => {
     if (!overview) return;
     const nextEnd = clickedDate > endDate ? overview.max_date : endDate;
-    setActiveSymbol(overview.symbol);
-    setStartDate(clickedDate);
-    setEndDate(nextEnd);
     loadReplayRange(overview.symbol, clickedDate, nextEnd, autoPlayOnClick);
   };
 
   const handleApplyRange = (nextStart: string, nextEnd: string) => {
     if (!nextStart || !nextEnd || nextStart > nextEnd) return;
     const targetSymbol = overview?.symbol ?? activeSymbol;
-    setActiveSymbol(targetSymbol);
-    setStartDate(nextStart);
-    setEndDate(nextEnd);
     loadReplayRange(targetSymbol, nextStart, nextEnd, false);
   };
 

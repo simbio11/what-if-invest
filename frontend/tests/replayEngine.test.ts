@@ -183,4 +183,68 @@ describe('ReplayEngine', () => {
     engine.togglePlay();
     expect(engine.getSnapshot().status).toBe('paused');
   });
+
+  it('recovers from buffering deadlock on failPrefetch() and retries onNeedMoreBars on play()', () => {
+    const onNeedMoreBars = vi.fn();
+    const engine = new ReplayEngine({ onNeedMoreBars });
+    const initial = makeBars(5, 2);
+    engine.load(initial, true);
+    engine.play();
+
+    // Advance past all 3 replay bars -> enters buffering and triggers first prefetch
+    for (let i = 0; i < 4; i++) {
+      engine.tick(200);
+    }
+    expect(engine.getSnapshot().status).toBe('buffering');
+    expect(onNeedMoreBars).toHaveBeenCalledTimes(1);
+
+    // Prefetch fails while buffering -> transitions to paused so user can retry
+    engine.failPrefetch();
+    expect(engine.getSnapshot().status).toBe('paused');
+
+    // Clicking Play enters buffering and retries onNeedMoreBars
+    engine.play();
+    expect(engine.getSnapshot().status).toBe('buffering');
+    expect(onNeedMoreBars).toHaveBeenCalledTimes(2);
+
+    // Successful retry resumes playing
+    const lastTime = initial[initial.length - 1].time;
+    engine.appendBars(makeBars(2, 0, lastTime + 3600), false);
+    expect(engine.getSnapshot().status).toBe('playing');
+  });
+
+  it('pauses at buffer edge without spamming retries when failPrefetch() happens during playback', () => {
+    const onNeedMoreBars = vi.fn();
+    const engine = new ReplayEngine({ onNeedMoreBars });
+    const initial = makeBars(205, 2);
+    engine.load(initial, true);
+    engine.play();
+
+    // Advance 6 bars so remaining = 197 <= 200 -> triggers prefetch once
+    for (let i = 0; i < 4; i++) {
+      engine.tick(250);
+    }
+    engine.tick(100);
+    expect(onNeedMoreBars).toHaveBeenCalledTimes(1);
+    expect(engine.getSnapshot().status).toBe('playing');
+
+    // Prefetch fails while still playing with buffered bars left
+    engine.failPrefetch();
+    expect(engine.getSnapshot().status).toBe('playing');
+
+    // Drain remaining 197 bars without spamming retries on every frame
+    for (let i = 0; i < 200; i++) {
+      engine.tick(200);
+      if (engine.getSnapshot().status === 'paused') break;
+    }
+
+    expect(engine.getSnapshot().status).toBe('paused');
+    expect(engine.getSnapshot().currentIndex).toBe(205);
+    expect(onNeedMoreBars).toHaveBeenCalledTimes(1);
+
+    // Clicking Play at buffer edge retries onNeedMoreBars cleanly
+    engine.play();
+    expect(engine.getSnapshot().status).toBe('buffering');
+    expect(onNeedMoreBars).toHaveBeenCalledTimes(2);
+  });
 });

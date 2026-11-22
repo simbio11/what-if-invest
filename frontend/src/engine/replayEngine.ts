@@ -51,6 +51,7 @@ export class ReplayEngine {
   private status: ReplayStatus = 'idle';
   private hasMore = false;
   private prefetchRequested = false;
+  private prefetchFailed = false;
   private hooks: ReplayHooks;
 
   constructor(hooks: ReplayHooks = {}) {
@@ -69,6 +70,7 @@ export class ReplayEngine {
     this.subProgress = 0;
     this.hasMore = hasMore;
     this.prefetchRequested = false;
+    this.prefetchFailed = false;
     this.status = this.bars.length > 0 ? 'paused' : 'idle';
     this.emitState();
   }
@@ -84,6 +86,7 @@ export class ReplayEngine {
     }
     this.hasMore = hasMore;
     this.prefetchRequested = false;
+    this.prefetchFailed = false;
     if (this.status === 'buffering') {
       if (this.currentIndex < this.bars.length) {
         this.status = 'playing';
@@ -95,10 +98,34 @@ export class ReplayEngine {
     this.emitState();
   }
 
+  /** Record a failed pagination prefetch and recover from any unrecoverable buffering wait. */
+  failPrefetch(): void {
+    this.prefetchFailed = true;
+    if (this.status === 'buffering') {
+      this.status = 'paused';
+      this.prefetchRequested = false;
+      this.prefetchFailed = false;
+      this.emitState();
+    } else if (this.status !== 'playing' && this.currentIndex >= this.bars.length) {
+      this.prefetchRequested = false;
+      this.prefetchFailed = false;
+    }
+  }
+
   play(): void {
     if (this.bars.length === 0) return;
     if (this.status === 'ended') {
       this.resetToStart();
+    }
+    if (this.currentIndex >= this.bars.length && this.hasMore) {
+      if (this.prefetchFailed) {
+        this.prefetchFailed = false;
+        this.prefetchRequested = false;
+      }
+      this.status = 'buffering';
+      this.maybeTriggerPrefetch();
+      this.emitState();
+      return;
     }
     this.status = 'playing';
     this.emitState();
@@ -127,6 +154,10 @@ export class ReplayEngine {
   resetToStart(): void {
     this.currentIndex = this.replayStartIndex;
     this.subProgress = 0;
+    if (this.prefetchFailed) {
+      this.prefetchFailed = false;
+      this.prefetchRequested = false;
+    }
     this.status = this.bars.length > 0 ? 'paused' : 'idle';
     this.emitState();
   }
@@ -220,6 +251,13 @@ export class ReplayEngine {
 
   private handleBufferEdge(): void {
     if (this.hasMore) {
+      if (this.prefetchFailed) {
+        this.status = 'paused';
+        this.prefetchRequested = false;
+        this.prefetchFailed = false;
+        this.emitState();
+        return;
+      }
       this.status = 'buffering';
       this.maybeTriggerPrefetch();
       this.emitState();
