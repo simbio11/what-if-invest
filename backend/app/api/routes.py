@@ -3,6 +3,7 @@ from fastapi import APIRouter, File, Query, UploadFile
 from fastapi.responses import JSONResponse
 
 from app.models import (
+    EventsResponse,
     OverviewResponse,
     ReplayBarsResponse,
     SimulateRequest,
@@ -12,6 +13,7 @@ from app.models import (
 )
 from app.providers.local_file import LocalFileProvider, LocalFileValidationError
 from app.providers.presets import get_symbol_spec
+from app.services.events import get_market_events
 from app.services.resolver import InvalidDateRangeError, MarketDataResolver, SymbolNotFoundError
 from app.services.simulator import (
     InvalidAllocationError,
@@ -86,5 +88,13 @@ def create_router(resolver: MarketDataResolver, local_provider: LocalFileProvide
             return JSONResponse(status_code=400, content={"detail": str(exc), "code": "INVALID_DATE_RANGE"})
         except SymbolNotFoundError as exc:
             return JSONResponse(status_code=404, content={"detail": str(exc), "code": "SYMBOL_NOT_FOUND"})
+
+    @router.get("/events", response_model=EventsResponse)
+    def list_market_events(
+        start: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+        end: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+        market: str | None = Query(default=None),
+    ) -> EventsResponse:
+        return EventsResponse(events=get_market_events(start=start, end=end, market=market))
 
     return router

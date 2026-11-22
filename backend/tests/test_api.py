@@ -184,3 +184,13 @@ def test_simulate_endpoint_success_and_error_codes(tmp_path: Path):
     )
     assert r_not_found.status_code == 404
     assert r_not_found.json()["code"] == "SYMBOL_NOT_FOUND"
+
+
+def test_events_endpoint_filtering(tmp_path: Path):
+    client = _build_client(tmp_path)
+    r = client.get("/api/events", params={"start": "2008-09-01", "end": "2009-03-31", "market": "US"})
+    assert r.status_code == 200
+    events = r.json()["events"]
+    assert len(events) >= 3
+    assert any(e["date"] == "2008-09-15" for e in events)
+    assert all(e["market"] in {"US", "GLOBAL"} for e in events)

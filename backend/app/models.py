@@ -216,3 +216,22 @@ class SimulateResponse(BaseModel):
     selected: SelectedStrategyResult
     comparisons: list[StrategyComparisonItem]
 
+
+# ==================== Phase 3: Historical Market Events ====================
+
+EventImpact = Literal["crash", "bull", "macro", "crisis"]
+EventMarket = Literal["US", "KR", "GLOBAL"]
+
+
+class MarketEvent(BaseModel):
+    date: str
+    title: str
+    summary: str
+    impact: EventImpact
+    market: EventMarket
+
+
+class EventsResponse(BaseModel):
+    events: list[MarketEvent]
+
+
