@@ -25,7 +25,8 @@ export function formatClock(epochSec: number, timezone: string): string {
     minute: '2-digit',
     hourCycle: 'h23',
   }).format(dt);
-  const tzLabel = timezone === 'Asia/Seoul' ? 'KST' : timezone === 'America/New_York' ? 'ET' : timezone;
+  const tzLabel =
+    timezone === 'Asia/Seoul' ? 'KST' : timezone === 'America/New_York' ? 'ET' : timezone;
   return `${parts} ${tzLabel}`;
 }
 
@@ -75,51 +76,112 @@ export const TopBar: React.FC<TopBarProps> = ({
   return (
     <header className="topbar">
       <div className="topbar-left">
-        {symbols.slice(0, 6).map((s) => (
-          <button
-            key={s.symbol}
-            type="button"
-            className={`symbol-btn ${s.symbol === activeSymbol ? 'active' : ''}`}
-            onClick={() => onSelectSymbol(s.symbol)}
-          >
-            {s.name}
-          </button>
-        ))}
+        <div className="brand-mark" title="What-If Invest Time-Machine">
+          <span className="brand-dot" />
+          <span>WHAT-IF</span>
+        </div>
+
+        <div className="segmented-group" role="tablist" aria-label="지수 프리셋">
+          {symbols.slice(0, 6).map((s) => (
+            <button
+              key={s.symbol}
+              type="button"
+              role="tab"
+              aria-selected={s.symbol === activeSymbol}
+              className={`symbol-btn ${s.symbol === activeSymbol ? 'active' : ''}`}
+              onClick={() => onSelectSymbol(s.symbol)}
+            >
+              {s.name}
+            </button>
+          ))}
+        </div>
+
         <form className="ticker-form" onSubmit={handleSubmit}>
+          <span className="ticker-search-icon" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <circle cx="11" cy="11" r="7" />
+              <line x1="20" y1="20" x2="16.2" y2="16.2" />
+            </svg>
+          </span>
           <input
             className="ticker-input"
             placeholder="티커 (AAPL, 005930.KS)"
             value={tickerInput}
             onChange={(e) => setTickerInput(e.target.value)}
           />
-          <button type="submit" className="btn">이동</button>
+          <button type="submit" className="btn sm">
+            이동
+          </button>
         </form>
       </div>
 
       <div className="topbar-center">
-        {currentBar ? (
-          <>
-            <span className="clock-display">{formatClock(currentBar.time, timezone)}</span>
-            <span className={`price-display ${pct !== null && pct < 0 ? 'down' : 'up'}`}>
-              {price?.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              {pct !== null && ` (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`}
-            </span>
-          </>
-        ) : (
-          <span className="clock-display">차트 로딩 중...</span>
-        )}
+        <div className="telemetry-cluster">
+          {currentBar ? (
+            <>
+              <span className="clock-display">{formatClock(currentBar.time, timezone)}</span>
+              <span className="telemetry-divider" />
+              <span className={`price-display ${pct !== null && pct < 0 ? 'down' : 'up'}`}>
+                <span>
+                  {price?.toLocaleString('en-US', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </span>
+                {pct !== null && (
+                  <span className="pct-pill">
+                    ({pct >= 0 ? '+' : ''}
+                    {pct.toFixed(2)}%)
+                  </span>
+                )}
+              </span>
+            </>
+          ) : (
+            <span className="clock-display">차트 로딩 중...</span>
+          )}
+        </div>
       </div>
 
       <div className="topbar-right">
-        {badge && <span className={`source-badge ${badge.cls}`}>{badge.text}</span>}
-        <button
-          type="button"
-          className={`btn ${chartMode === 'candlestick' ? 'active' : ''}`}
-          onClick={() => onChangeChartMode(chartMode === 'candlestick' ? 'line' : 'candlestick')}
-        >
-          {chartMode === 'candlestick' ? '캔들' : '라인'}
-        </button>
-        <button type="button" className="btn" onClick={onOpenUpload}>
+        {badge && (
+          <span className={`source-badge ${badge.cls}`}>
+            <span className="source-dot" />
+            {badge.text}
+          </span>
+        )}
+
+        <div className="segmented-group" aria-label="차트 형태">
+          <button
+            type="button"
+            className={`seg-btn ${chartMode === 'candlestick' ? 'active' : ''}`}
+            onClick={() => onChangeChartMode('candlestick')}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <line x1="8" y1="4" x2="8" y2="20" />
+              <rect x="6" y="8" width="4" height="7" fill="currentColor" />
+              <line x1="16" y1="5" x2="16" y2="19" />
+              <rect x="14" y="10" width="4" height="6" />
+            </svg>
+            캔들
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${chartMode === 'line' ? 'active' : ''}`}
+            onClick={() => onChangeChartMode('line')}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+              <polyline points="3 16 9 10 13 13 21 5" />
+            </svg>
+            라인
+          </button>
+        </div>
+
+        <button type="button" className="btn" onClick={onOpenUpload} title="로컬 CSV/Parquet 업로드">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
           CSV/Parquet
         </button>
       </div>

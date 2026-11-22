@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   apiClient,
   ApiClientError,
+  type DailyBar,
   type OverviewResponse,
   type ReplayBarsResponse,
   type SymbolInfo,
@@ -27,6 +28,54 @@ export function resolveDefaultStartDate(ov: OverviewResponse): string {
   return ov.min_date <= '2008-09-01' && ov.max_date >= '2008-09-01'
     ? '2008-09-01'
     : ov.bars[Math.max(0, Math.floor(ov.bars.length * 0.7))]?.time || ov.min_date;
+}
+
+/**
+ * Builds the historical daily prefix strictly before the first hourly replay bar so the main
+ * chart can zoom out all the way back to the earliest available date (e.g., 1927) while keeping
+ * every future bar after the current replay cursor completely hidden.
+ */
+export function buildHistoricalPrefix(
+  overviewBars: DailyBar[],
+  replayBars: ReplayBar[],
+  timezone: string
+): ReplayBar[] {
+  if (overviewBars.length === 0 || replayBars.length === 0) {
+    return [];
+  }
+  const firstReplayTime = replayBars[0].time;
+  const firstReplayDate = epochToDateStr(firstReplayTime, timezone);
+  const prefix: ReplayBar[] = [];
+  let lastTime: number | null = null;
+
+  for (const d of overviewBars) {
+    if (d.time >= firstReplayDate) {
+      break;
+    }
+    const parts = d.time.split('-');
+    if (parts.length !== 3) continue;
+    const epochSec = Math.floor(
+      Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 0, 0, 0) / 1000
+    );
+    if (!Number.isFinite(epochSec) || epochSec >= firstReplayTime) {
+      continue;
+    }
+    if (lastTime !== null && epochSec <= lastTime) {
+      continue;
+    }
+    lastTime = epochSec;
+    prefix.push({
+      time: epochSec,
+      open: d.open,
+      high: d.high,
+      low: d.low,
+      close: d.close,
+      volume: d.volume,
+      source: 'interpolated',
+      isContext: true,
+    });
+  }
+  return prefix;
 }
 
 export interface RequestGuard {
@@ -157,6 +206,7 @@ export const App: React.FC = () => {
   const chartRef = useRef<MainReplayChartHandle | null>(null);
   const requestGuardRef = useRef<RequestGuard>(createRequestGuard());
   const overviewRef = useRef<OverviewResponse | null>(null);
+  const historyPrefixRef = useRef<ReplayBar[]>([]);
   const nextCursorRef = useRef<string | null>(null);
   const rangeRef = useRef({ symbol: '^GSPC', start: '', end: '' });
   const playbackEpochRef = useRef<number>(0);
@@ -181,29 +231,49 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const syncVisibleToChart = useCallback(
+    (focusRecentCount?: number) => {
+      const visible = engine.getVisibleBars();
+      const combined =
+        historyPrefixRef.current.length > 0
+          ? [...historyPrefixRef.current, ...visible]
+          : visible;
+      chartRef.current?.setBars(
+        combined,
+        focusRecentCount !== undefined ? { focusRecentCount } : undefined
+      );
+    },
+    [engine]
+  );
+
   const commitReplayBars = useCallback(
     (
       symbol: string,
       start: string,
       end: string,
       res: ReplayBarsResponse,
-      autoStart: boolean
+      autoStart: boolean,
+      ovOverride?: OverviewResponse
     ) => {
+      const activeOv = ovOverride ?? overviewRef.current;
       rangeRef.current = { symbol, start, end };
       nextCursorRef.current = res.next_cursor;
       playbackEpochRef.current += 1;
       engine.load(res.bars, res.has_more);
       const visible = engine.getVisibleBars();
+      historyPrefixRef.current = activeOv
+        ? buildHistoricalPrefix(activeOv.bars, res.bars, activeOv.timezone)
+        : [];
       setActiveSymbol(symbol);
       setStartDate(start);
       setEndDate(end);
       setReferenceClose(visible.length > 0 ? visible[visible.length - 1].close : null);
-      chartRef.current?.setBars(visible);
+      syncVisibleToChart(96);
       if (autoStart) {
         engine.play();
       }
     },
-    [engine]
+    [engine, syncVisibleToChart]
   );
 
   const loadReplayRange = useCallback(
@@ -244,7 +314,7 @@ export const App: React.FC = () => {
           overviewRef.current = ov;
           setOverview(ov);
           if (ov.notice) showToast(ov.notice);
-          commitReplayBars(ov.symbol, start, end, res, false);
+          commitReplayBars(ov.symbol, start, end, res, false, ov);
         },
         onRollback: (err) => {
           setActiveSymbol((prev) => overviewRef.current?.symbol ?? prev);
@@ -331,12 +401,12 @@ export const App: React.FC = () => {
         engine.stepForward();
       } else if (e.code === 'ArrowLeft') {
         engine.stepBackward();
-        chartRef.current?.setBars(engine.getVisibleBars());
+        syncVisibleToChart();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [engine]);
+  }, [engine, syncVisibleToChart]);
 
   useEffect(() => {
     let mounted = true;
@@ -386,6 +456,8 @@ export const App: React.FC = () => {
       <MainReplayChart
         ref={chartRef}
         symbolName={overview?.name ?? activeSymbol}
+        minDate={overview?.min_date ?? ''}
+        currentBar={snapshot.currentBar}
         chartMode={chartMode}
         loading={loading}
       />
@@ -393,6 +465,7 @@ export const App: React.FC = () => {
       <PlaybackBar
         status={snapshot.status}
         speedHoursPerSec={snapshot.speedHoursPerSec}
+        progressRatio={snapshot.progressRatio}
         startDate={startDate}
         endDate={endDate}
         minDate={overview?.min_date ?? ''}
@@ -401,12 +474,12 @@ export const App: React.FC = () => {
         onTogglePlay={() => engine.togglePlay()}
         onStepBack={() => {
           engine.stepBackward();
-          chartRef.current?.setBars(engine.getVisibleBars());
+          syncVisibleToChart();
         }}
         onStepForward={() => engine.stepForward()}
         onReset={() => {
           engine.resetToStart();
-          chartRef.current?.setBars(engine.getVisibleBars());
+          syncVisibleToChart(96);
         }}
         onChangeSpeed={(s) => engine.setSpeed(s)}
         onApplyRange={handleApplyRange}

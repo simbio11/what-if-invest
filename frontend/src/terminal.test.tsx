@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import {
   App,
+  buildHistoricalPrefix,
   createRequestGuard,
   epochToDateStr,
   resolveDefaultStartDate,
@@ -410,6 +411,27 @@ describe('Trading terminal pure helpers', () => {
     expect(engine.getSnapshot().totalLoaded).toBe(2);
     expect(engine.getSnapshot().hasMore).toBe(true);
   });
+  it('builds strictly ascending historical daily prefix strictly before the first replay bar', () => {
+    const history: DailyBar[] = [
+      { time: '1927-12-30', open: 17.66, high: 17.66, low: 17.66, close: 17.66, volume: 0 },
+      { time: '2024-01-01', open: 4700, high: 4720, low: 4690, close: 4710, volume: 500 },
+      { time: '2024-01-02', open: 4745, high: 4755, low: 4730, close: 4750, volume: 900 },
+      { time: '2024-01-03', open: 4750, high: 4760, low: 4740, close: 4755, volume: 800 },
+    ];
+    // SAMPLE_BAR is 2024-01-02 09:30 ET (1704205800)
+    const prefix = buildHistoricalPrefix(history, [SAMPLE_BAR], 'America/New_York');
+    expect(prefix).toHaveLength(2);
+    expect(prefix[0].time).toBeLessThan(0); // pre-1970 1927-12-30
+    expect(prefix[1].time).toBeGreaterThan(prefix[0].time);
+    expect(prefix[1].time).toBeLessThan(SAMPLE_BAR.time);
+    expect(prefix.every((b) => b.isContext)).toBe(true);
+
+    // KST check: 2024-01-02 09:00 KST is 2024-01-02 00:00:00 UTC (1704153600)
+    const krFirstBar: ReplayBar = { ...SAMPLE_BAR, time: 1704153600 };
+    const krPrefix = buildHistoricalPrefix(history, [krFirstBar], 'Asia/Seoul');
+    expect(krPrefix).toHaveLength(2);
+    expect(krPrefix[1].time).toBeLessThan(krFirstBar.time);
+  });
 });
 
 describe('Trading terminal components SSR markup', () => {
@@ -430,17 +452,19 @@ describe('Trading terminal components SSR markup', () => {
     expect(html).toContain('S&amp;P 500');
     expect(html).toContain('KOSPI');
     expect(html).toContain('2024-01-02 09:30 ET');
-    expect(html).toContain('4,750.50 (+1.07%)');
+    expect(html).toContain('4,750.50');
+    expect(html).toContain('(+1.07%)');
     expect(html).toContain('price-display up');
     expect(html).toContain('실제 1h · Dukascopy');
     expect(html).toContain('캔들');
   });
 
-  it('renders PlaybackBar with transport controls, speed presets, and date inputs', () => {
+  it('renders PlaybackBar with transport controls, speed presets, progress bar, and date inputs', () => {
     const html = renderToStaticMarkup(
       <PlaybackBar
         status="paused"
         speedHoursPerSec={6}
+        progressRatio={0.42}
         startDate="2008-09-01"
         endDate="2026-11-20"
         minDate="1928-01-03"
@@ -455,21 +479,31 @@ describe('Trading terminal components SSR markup', () => {
         onToggleAutoPlay={() => {}}
       />
     );
-    expect(html).toContain('▶ 재생');
+    expect(html).toContain('재생');
     expect(html).toContain('6h/s ★');
     expect(html).toContain('1주/s');
     expect(html).toContain('1달/s');
     expect(html).toContain('2008-09-01');
     expect(html).toContain('클릭 즉시재생');
+    expect(html).toContain('42%');
   });
 
-  it('renders MainReplayChart overlay pill, OverviewMinimap, UploadModal, and App shell', () => {
+  it('renders MainReplayChart overlay HUD, OverviewMinimap, UploadModal, and App shell', () => {
     const chartHtml = renderToStaticMarkup(
-      <MainReplayChart symbolName="S&P 500" chartMode="candlestick" loading={true} />
+      <MainReplayChart
+        symbolName="S&P 500"
+        minDate="1927-12-30"
+        currentBar={SAMPLE_BAR}
+        chartMode="candlestick"
+        loading={true}
+      />
     );
     expect(chartHtml).toContain('main-chart-stage');
     expect(chartHtml).toContain('S&amp;P 500');
     expect(chartHtml).toContain('1H 리플레이 (미래 숨김)');
+    expect(chartHtml).toContain('1927-12-30');
+    expect(chartHtml).toContain('전체 과거 보기');
+    expect(chartHtml).toContain('현재 구간 확대');
     expect(chartHtml).toContain('불러오는 중...');
 
     const minimapHtml = renderToStaticMarkup(

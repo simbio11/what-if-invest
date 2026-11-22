@@ -12,9 +12,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({ symbol, onClose, onUpl
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const handleClose = () => {
+    if (submitting) return;
+    onClose();
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!file) return;
+    if (!file || submitting) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -31,22 +36,25 @@ export const UploadModal: React.FC<UploadModalProps> = ({ symbol, onClose, onUpl
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" onClick={handleClose}>
       <form className="modal-card" onClick={(e) => e.stopPropagation()} onSubmit={handleSubmit}>
-        <h3 style={{ margin: 0 }}>로컬 CSV / Parquet 업로드 ({symbol})</h3>
-        <p style={{ margin: 0, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+        <h3 style={{ margin: 0, fontSize: 15 }}>로컬 CSV / Parquet 업로드 ({symbol})</h3>
+        <p style={{ margin: 0, color: 'var(--text-muted)', lineHeight: 1.55, fontSize: 12.5 }}>
           필수 컬럼: <code>date/datetime</code>, <code>open</code>, <code>high</code>,{' '}
           <code>low</code>, <code>close</code> (선택: <code>volume</code>). 업로드된 구간의 데이터는
           외부 API보다 최우선으로 적용됩니다.
         </p>
-        <input
-          type="file"
-          accept=".csv,.parquet"
-          onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-        />
-        {error && <div style={{ color: 'var(--down)' }}>{error}</div>}
+        <div className="modal-dropzone">
+          <input
+            type="file"
+            accept=".csv,.parquet"
+            disabled={submitting}
+            onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+          />
+        </div>
+        {error && <div style={{ color: 'var(--down)', fontSize: 12.5 }}>{error}</div>}
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" onClick={handleClose} disabled={submitting}>
             취소
           </button>
           <button type="submit" className="btn primary" disabled={!file || submitting}>

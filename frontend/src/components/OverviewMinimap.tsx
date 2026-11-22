@@ -76,22 +76,23 @@ export const OverviewMinimap: React.FC<OverviewMinimapProps> = ({
 
     const chart = createChart(el, {
       layout: {
-        background: { type: ColorType.Solid, color: '#131722' },
-        textColor: '#8b95a7',
+        background: { type: ColorType.Solid, color: '#0d121c' },
+        textColor: '#7c8ba1',
+        fontFamily: "'JetBrains Mono', 'Consolas', monospace",
       },
       grid: {
         vertLines: { visible: false },
-        horzLines: { color: '#1b2231' },
+        horzLines: { color: 'rgba(148, 163, 184, 0.06)' },
       },
       rightPriceScale: { visible: false },
-      timeScale: { borderColor: '#242c3d' },
+      timeScale: { borderColor: 'rgba(148, 163, 184, 0.12)', minBarSpacing: 0.005 },
       handleScroll: false,
       handleScale: false,
     });
     const series = chart.addSeries(AreaSeries, {
-      lineColor: '#3b82f6',
-      topColor: 'rgba(59, 130, 246, 0.35)',
-      bottomColor: 'rgba(59, 130, 246, 0.02)',
+      lineColor: '#38bdf8',
+      topColor: 'rgba(56, 189, 248, 0.30)',
+      bottomColor: 'rgba(56, 189, 248, 0.01)',
       lineWidth: 1,
     });
     chartRef.current = chart;
@@ -141,18 +142,19 @@ export const OverviewMinimap: React.FC<OverviewMinimapProps> = ({
   return (
     <section className={`minimap-section ${collapsed ? 'collapsed' : ''}`}>
       <div className="minimap-header">
-        <span>
-          전체 역사 타임라인 ({minDate || '—'} ~ {maxDate || '—'}) · 원하는 날짜를 클릭하면 그 시점으로 이동합니다
+        <span className="minimap-title">
+          <strong>전체 역사 타임라인 ({minDate || '—'} ~ {maxDate || '—'})</strong>
+          <span>· 원하는 날짜를 클릭하면 그 시점으로 즉시 이동합니다</span>
         </span>
         <div className="playback-group">
           <button
             type="button"
-            className={`btn ${spoilerHide ? 'active' : ''}`}
+            className={`btn sm ${spoilerHide ? 'active' : ''}`}
             onClick={() => setSpoilerHide((v) => !v)}
           >
             스포일러 방지
           </button>
-          <button type="button" className="btn" onClick={() => setCollapsed((v) => !v)}>
+          <button type="button" className="btn sm" onClick={() => setCollapsed((v) => !v)}>
             {collapsed ? '타임라인 펼치기 ▲' : '접기 ▼'}
           </button>
         </div>
