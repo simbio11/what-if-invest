@@ -16,11 +16,21 @@
 - 날짜 연동 **역사적 시장 속보 뉴스 티커** (`GET /api/events`, 1929~2025년 주요 사건 50여 건, 미래 뉴스 완전 숨김)
 - **미래 블라인드 수동 매매 vs AI 4종 대결**: 4종 역사적 챌린지 시나리오(2008 리먼 · 2020 코로나 · 2000 닷컴 · 1997 IMF) 및 커스텀 구간, 미니맵 스포일러 자동 잠금, 실시간 매수/매도 버튼 및 단축키(`B`/`S`), 실시간 VS AI 5자 순위표, 종료 시 5자 통합 결말 성적표
 
-## 실행 방법
+## 라이브 웹 접속 (배포 버전)
+로컬 서버 없이 브라우저에서 바로 열 수 있습니다:
+- **URL**: https://what-if-invest.cmkschcmksch.workers.dev
+
+## 실행 방법 (로컬 개발)
 ```powershell
 .\scripts\dev.ps1
 ```
 브라우저에서 `http://localhost:5173`을 엽니다.
+
+## 재배포 방법 (Cloudflare Workers)
+```powershell
+cd frontend; npm run build
+cd ..\worker; wrangler deploy
+```
 
 ## 테스트 실행
 ```powershell
