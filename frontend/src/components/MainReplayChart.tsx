@@ -12,7 +12,9 @@ import {
   type SeriesType,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import type { ReplayBar } from '../engine/types';
+import { timeframeLabel } from '../engine/timeframe';
+import type { ReplayBar, Timeframe } from '../engine/types';
+import { formatClockWithWeekday } from './TopBar';
 
 export interface SetBarsOptions {
   /** Number of latest bars to zoom onto when initializing a replay view; omit to keep current zoom. */
@@ -29,7 +31,11 @@ export interface MainReplayChartHandle {
 interface MainReplayChartProps {
   symbolName: string;
   minDate: string;
+  timezone: string;
+  timeframe: Timeframe;
   currentBar: ReplayBar | null;
+  liveTimeSec: number | null;
+  isPlaying: boolean;
   chartMode: 'candlestick' | 'line';
   loading: boolean;
 }
@@ -75,7 +81,6 @@ function updateSeriesBar(series: ActiveSeries, bar: ReplayBar): void {
 
 function computeMinBarSpacing(containerWidth: number, totalBars: number): number {
   if (containerWidth <= 0 || totalBars <= 0) return 0.01;
-  // Allow zooming all the way out to view 100% of loaded history (e.g., 1927~present) in one viewport
   return Math.min(0.5, Math.max(0.005, (containerWidth * 0.92) / (totalBars + 20)));
 }
 
@@ -84,7 +89,20 @@ function formatNum(val: number): string {
 }
 
 export const MainReplayChart = React.forwardRef<MainReplayChartHandle, MainReplayChartProps>(
-  ({ symbolName, minDate, currentBar, chartMode, loading }, ref) => {
+  (
+    {
+      symbolName,
+      minDate,
+      timezone,
+      timeframe,
+      currentBar,
+      liveTimeSec,
+      isPlaying,
+      chartMode,
+      loading,
+    },
+    ref
+  ) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const chartRef = useRef<IChartApi | null>(null);
     const seriesRef = useRef<ActiveSeries | null>(null);
@@ -202,6 +220,13 @@ export const MainReplayChart = React.forwardRef<MainReplayChartHandle, MainRepla
       }
     }, [chartMode]);
 
+    // Update time axis timeVisible nicely: hide HH:MM on 1D/1W, show HH:MM on 1H/4H
+    useEffect(() => {
+      chartRef.current?.timeScale().applyOptions({
+        timeVisible: timeframe === '1H' || timeframe === '4H',
+      });
+    }, [timeframe]);
+
     const handleFitAllHistory = () => {
       const chart = chartRef.current;
       if (!chart || barsRef.current.length === 0) return;
@@ -257,16 +282,27 @@ export const MainReplayChart = React.forwardRef<MainReplayChartHandle, MainRepla
     }));
 
     const isUp = currentBar ? currentBar.close >= currentBar.open : true;
+    const hudTime = liveTimeSec ?? currentBar?.time ?? null;
 
     return (
       <section className="main-chart-stage">
         <div className="chart-overlay-pill">
           <div className="chart-hud-top">
             <span className="chart-hud-title">{symbolName}</span>
-            <span className="chart-hud-tag">1H 리플레이 (미래 숨김)</span>
-            {minDate && <span className="chart-hud-ohlc">과거 전체 ({minDate}~) 줌아웃 가능</span>}
+            <span className="chart-hud-tag">{timeframeLabel(timeframe)}</span>
+            <span className="chart-hud-subtag">미래 숨김</span>
+            {minDate && <span className="chart-hud-meta">({minDate}~ 줌아웃 가능)</span>}
             {loading && <span className="chart-hud-tag">불러오는 중...</span>}
           </div>
+
+          {hudTime !== null && (
+            <div className={`chart-hud-clock ${isPlaying ? 'live' : ''}`}>
+              <span className={`live-pulse-dot ${isPlaying ? 'active' : ''}`} />
+              <span>{formatClockWithWeekday(hudTime, timezone)}</span>
+              {isPlaying && <span className="live-status-label">PLAYING</span>}
+            </div>
+          )}
+
           {currentBar && (
             <div className="chart-hud-ohlc">
               <span>
@@ -300,7 +336,7 @@ export const MainReplayChart = React.forwardRef<MainReplayChartHandle, MainRepla
             type="button"
             className="btn sm"
             onClick={handleZoomToReplay}
-            title="현재 리플레이 1시간봉 확대"
+            title="현재 리플레이 구간 확대"
           >
             현재 구간 확대
           </button>

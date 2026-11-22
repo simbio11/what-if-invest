@@ -5,6 +5,8 @@ export type DataSourceTag =
   | 'yahoo_1h'
   | 'interpolated';
 
+export type Timeframe = '1H' | '4H' | '1D' | '1W';
+
 export interface ReplayBar {
   time: number; // UTC Unix seconds
   open: number;
@@ -26,6 +28,10 @@ export interface ReplaySnapshot {
   totalLoaded: number;
   hasMore: boolean;
   currentBar: ReplayBar | null;
+  /** Currently forming candle during smooth playback, or currentBar when paused/idle. */
+  liveBar: ReplayBar | null;
+  /** Live interpolated UTC Unix epoch seconds reflecting sub-bar playback progress. */
+  liveTimeSec: number | null;
   progressRatio: number;
 }
 

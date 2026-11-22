@@ -1,18 +1,25 @@
 import React, { useState } from 'react';
 import type { SymbolInfo } from '../api/client';
-import type { DataSourceTag, ReplayBar } from '../engine/types';
+import { TIMEFRAME_OPTIONS } from '../engine/timeframe';
+import type { DataSourceTag, ReplayBar, Timeframe } from '../engine/types';
 
 interface TopBarProps {
   symbols: SymbolInfo[];
   activeSymbol: string;
   timezone: string;
   currentBar: ReplayBar | null;
+  liveTimeSec: number | null;
+  isPlaying: boolean;
   referenceClose: number | null;
+  timeframe: Timeframe;
   chartMode: 'candlestick' | 'line';
   onSelectSymbol: (symbol: string) => void;
+  onChangeTimeframe: (tf: Timeframe) => void;
   onChangeChartMode: (mode: 'candlestick' | 'line') => void;
   onOpenUpload: () => void;
 }
+
+const WEEKDAYS_KO = ['일', '월', '화', '수', '목', '금', '토'];
 
 export function formatClock(epochSec: number, timezone: string): string {
   const dt = new Date(epochSec * 1000);
@@ -28,6 +35,25 @@ export function formatClock(epochSec: number, timezone: string): string {
   const tzLabel =
     timezone === 'Asia/Seoul' ? 'KST' : timezone === 'America/New_York' ? 'ET' : timezone;
   return `${parts} ${tzLabel}`;
+}
+
+export function formatClockWithWeekday(epochSec: number, timezone: string): string {
+  const dt = new Date(epochSec * 1000);
+  const parts = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(dt);
+  const [datePart, timePart] = parts.split(' ');
+  const [y, m, d] = datePart.split('-').map(Number);
+  const dow = WEEKDAYS_KO[new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+  const tzLabel =
+    timezone === 'Asia/Seoul' ? 'KST' : timezone === 'America/New_York' ? 'ET' : timezone;
+  return `${datePart} (${dow}) ${timePart} ${tzLabel}`;
 }
 
 export function sourceLabel(source: DataSourceTag): { text: string; cls: string } {
@@ -50,9 +76,13 @@ export const TopBar: React.FC<TopBarProps> = ({
   activeSymbol,
   timezone,
   currentBar,
+  liveTimeSec,
+  isPlaying,
   referenceClose,
+  timeframe,
   chartMode,
   onSelectSymbol,
+  onChangeTimeframe,
   onChangeChartMode,
   onOpenUpload,
 }) => {
@@ -72,6 +102,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       ? ((price - referenceClose) / referenceClose) * 100
       : null;
   const badge = currentBar ? sourceLabel(currentBar.source) : null;
+  const displayTime = liveTimeSec ?? currentBar?.time ?? null;
 
   return (
     <header className="topbar">
@@ -116,10 +147,13 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       <div className="topbar-center">
-        <div className="telemetry-cluster">
-          {currentBar ? (
+        <div className={`telemetry-cluster ${isPlaying ? 'live' : ''}`}>
+          {displayTime !== null && currentBar ? (
             <>
-              <span className="clock-display">{formatClock(currentBar.time, timezone)}</span>
+              <span className="clock-display">
+                <span className={`live-pulse-dot ${isPlaying ? 'active' : ''}`} />
+                {formatClockWithWeekday(displayTime, timezone)}
+              </span>
               <span className="telemetry-divider" />
               <span className={`price-display ${pct !== null && pct < 0 ? 'down' : 'up'}`}>
                 <span>
@@ -143,6 +177,20 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       <div className="topbar-right">
+        <div className="segmented-group" role="group" aria-label="봉 단위 선택">
+          {TIMEFRAME_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              className={`seg-btn ${timeframe === opt.value ? 'active' : ''}`}
+              onClick={() => onChangeTimeframe(opt.value)}
+              title={opt.label}
+            >
+              {opt.short}
+            </button>
+          ))}
+        </div>
+
         {badge && (
           <span className={`source-badge ${badge.cls}`}>
             <span className="source-dot" />
@@ -182,7 +230,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             <polyline points="17 8 12 3 7 8" />
             <line x1="12" y1="3" x2="12" y2="15" />
           </svg>
-          CSV/Parquet
+          CSV
         </button>
       </div>
     </header>

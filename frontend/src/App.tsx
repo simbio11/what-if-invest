@@ -13,7 +13,8 @@ import { PlaybackBar } from './components/PlaybackBar';
 import { TopBar } from './components/TopBar';
 import { UploadModal } from './components/UploadModal';
 import { ReplayEngine } from './engine/replayEngine';
-import type { ReplayBar, ReplaySnapshot } from './engine/types';
+import { TimeframeStream, buildTimeframeBars } from './engine/timeframe';
+import type { ReplayBar, ReplaySnapshot, Timeframe } from './engine/types';
 
 export function epochToDateStr(epochSec: number, timezone: string): string {
   return new Intl.DateTimeFormat('sv-SE', {
@@ -31,9 +32,8 @@ export function resolveDefaultStartDate(ov: OverviewResponse): string {
 }
 
 /**
- * Builds the historical daily prefix strictly before the first hourly replay bar so the main
- * chart can zoom out all the way back to the earliest available date (e.g., 1927) while keeping
- * every future bar after the current replay cursor completely hidden.
+ * Builds the historical daily prefix strictly before the first hourly replay bar.
+ * Kept exported for backwards-compatible unit tests and 1H prefix checks.
  */
 export function buildHistoricalPrefix(
   overviewBars: DailyBar[],
@@ -43,39 +43,8 @@ export function buildHistoricalPrefix(
   if (overviewBars.length === 0 || replayBars.length === 0) {
     return [];
   }
-  const firstReplayTime = replayBars[0].time;
-  const firstReplayDate = epochToDateStr(firstReplayTime, timezone);
-  const prefix: ReplayBar[] = [];
-  let lastTime: number | null = null;
-
-  for (const d of overviewBars) {
-    if (d.time >= firstReplayDate) {
-      break;
-    }
-    const parts = d.time.split('-');
-    if (parts.length !== 3) continue;
-    const epochSec = Math.floor(
-      Date.UTC(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 0, 0, 0) / 1000
-    );
-    if (!Number.isFinite(epochSec) || epochSec >= firstReplayTime) {
-      continue;
-    }
-    if (lastTime !== null && epochSec <= lastTime) {
-      continue;
-    }
-    lastTime = epochSec;
-    prefix.push({
-      time: epochSec,
-      open: d.open,
-      high: d.high,
-      low: d.low,
-      close: d.close,
-      volume: d.volume,
-      source: 'interpolated',
-      isContext: true,
-    });
-  }
-  return prefix;
+  const combined = buildTimeframeBars(overviewBars, replayBars, '1H', timezone);
+  return combined.slice(0, Math.max(0, combined.length - replayBars.length));
 }
 
 export interface RequestGuard {
@@ -186,6 +155,7 @@ export const App: React.FC = () => {
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
   const [referenceClose, setReferenceClose] = useState<number | null>(null);
+  const [timeframe, setTimeframe] = useState<Timeframe>('1H');
   const [chartMode, setChartMode] = useState<'candlestick' | 'line'>('candlestick');
   const [autoPlayOnClick, setAutoPlayOnClick] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
@@ -199,6 +169,8 @@ export const App: React.FC = () => {
     totalLoaded: 0,
     hasMore: false,
     currentBar: null,
+    liveBar: null,
+    liveTimeSec: null,
     progressRatio: 0,
   });
 
@@ -206,7 +178,8 @@ export const App: React.FC = () => {
   const chartRef = useRef<MainReplayChartHandle | null>(null);
   const requestGuardRef = useRef<RequestGuard>(createRequestGuard());
   const overviewRef = useRef<OverviewResponse | null>(null);
-  const historyPrefixRef = useRef<ReplayBar[]>([]);
+  const timeframeRef = useRef<Timeframe>('1H');
+  const tfStreamRef = useRef<TimeframeStream>(new TimeframeStream('1H', 'America/New_York'));
   const nextCursorRef = useRef<string | null>(null);
   const rangeRef = useRef({ symbol: '^GSPC', start: '', end: '' });
   const playbackEpochRef = useRef<number>(0);
@@ -232,18 +205,29 @@ export const App: React.FC = () => {
   }, []);
 
   const syncVisibleToChart = useCallback(
-    (focusRecentCount?: number) => {
+    (focusRecentCount?: number, tfOverride?: Timeframe, ovOverride?: OverviewResponse | null) => {
+      const activeOv = ovOverride ?? overviewRef.current;
+      const activeTf = tfOverride ?? timeframeRef.current;
+      const tz = activeOv?.timezone ?? 'America/New_York';
+      tfStreamRef.current.configure(activeTf, tz);
       const visible = engine.getVisibleBars();
-      const combined =
-        historyPrefixRef.current.length > 0
-          ? [...historyPrefixRef.current, ...visible]
-          : visible;
+      const aggregated = tfStreamRef.current.reset(activeOv?.bars ?? [], visible);
       chartRef.current?.setBars(
-        combined,
+        aggregated,
         focusRecentCount !== undefined ? { focusRecentCount } : undefined
       );
     },
     [engine]
+  );
+
+  const handleChangeTimeframe = useCallback(
+    (nextTf: Timeframe) => {
+      timeframeRef.current = nextTf;
+      setTimeframe(nextTf);
+      const focusBars = nextTf === '1W' ? 104 : nextTf === '1D' ? 120 : 96;
+      syncVisibleToChart(focusBars, nextTf);
+    },
+    [syncVisibleToChart]
   );
 
   const commitReplayBars = useCallback(
@@ -261,14 +245,11 @@ export const App: React.FC = () => {
       playbackEpochRef.current += 1;
       engine.load(res.bars, res.has_more);
       const visible = engine.getVisibleBars();
-      historyPrefixRef.current = activeOv
-        ? buildHistoricalPrefix(activeOv.bars, res.bars, activeOv.timezone)
-        : [];
       setActiveSymbol(symbol);
       setStartDate(start);
       setEndDate(end);
       setReferenceClose(visible.length > 0 ? visible[visible.length - 1].close : null);
-      syncVisibleToChart(96);
+      syncVisibleToChart(96, timeframeRef.current, activeOv);
       if (autoStart) {
         engine.play();
       }
@@ -331,10 +312,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     engine.setHooks({
       onBarUpdate: (formingBar: ReplayBar) => {
-        chartRef.current?.updateBar(formingBar);
+        const agg = tfStreamRef.current.previewFormingBar(formingBar);
+        chartRef.current?.updateBar(agg);
       },
       onBarClose: (closedBar: ReplayBar) => {
-        chartRef.current?.updateBar(closedBar);
+        const agg = tfStreamRef.current.commitClosedBar(closedBar);
+        chartRef.current?.updateBar(agg);
       },
       onRangeEnd: () => {
         showToast('선택한 구간의 리플레이가 종료되었습니다.');
@@ -434,9 +417,12 @@ export const App: React.FC = () => {
     loadReplayRange(targetSymbol, nextStart, nextEnd, false);
   };
 
+  const displayBar = snapshot.liveBar ?? snapshot.currentBar;
+  const displayTimeSec = snapshot.liveTimeSec ?? displayBar?.time ?? null;
+  const isPlaying = snapshot.status === 'playing';
   const currentDateStr =
-    snapshot.currentBar && overview
-      ? epochToDateStr(snapshot.currentBar.time, overview.timezone)
+    displayTimeSec !== null && overview
+      ? epochToDateStr(displayTimeSec, overview.timezone)
       : startDate || null;
 
   return (
@@ -445,10 +431,14 @@ export const App: React.FC = () => {
         symbols={symbols}
         activeSymbol={activeSymbol}
         timezone={overview?.timezone ?? 'America/New_York'}
-        currentBar={snapshot.currentBar}
+        currentBar={displayBar}
+        liveTimeSec={displayTimeSec}
+        isPlaying={isPlaying}
         referenceClose={referenceClose}
+        timeframe={timeframe}
         chartMode={chartMode}
         onSelectSymbol={loadSymbol}
+        onChangeTimeframe={handleChangeTimeframe}
         onChangeChartMode={setChartMode}
         onOpenUpload={() => setUploadOpen(true)}
       />
@@ -457,7 +447,11 @@ export const App: React.FC = () => {
         ref={chartRef}
         symbolName={overview?.name ?? activeSymbol}
         minDate={overview?.min_date ?? ''}
-        currentBar={snapshot.currentBar}
+        timezone={overview?.timezone ?? 'America/New_York'}
+        timeframe={timeframe}
+        currentBar={displayBar}
+        liveTimeSec={displayTimeSec}
+        isPlaying={isPlaying}
         chartMode={chartMode}
         loading={loading}
       />

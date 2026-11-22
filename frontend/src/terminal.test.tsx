@@ -18,7 +18,7 @@ import {
   parseMinimapClickTime,
 } from './components/OverviewMinimap';
 import { PlaybackBar } from './components/PlaybackBar';
-import { TopBar, formatClock, sourceLabel } from './components/TopBar';
+import { TopBar, formatClock, formatClockWithWeekday, sourceLabel } from './components/TopBar';
 import { UploadModal } from './components/UploadModal';
 import type { DailyBar, OverviewResponse, SymbolInfo } from './api/client';
 import type { ReplayBar } from './engine/types';
@@ -435,27 +435,39 @@ describe('Trading terminal pure helpers', () => {
 });
 
 describe('Trading terminal components SSR markup', () => {
-  it('renders TopBar with preset symbols, formatted clock, price change, and source badge', () => {
+  it('renders TopBar with preset symbols, timeframe selector, live clock with weekday, price change, and source badge', () => {
+    // 2024-01-02 09:45 ET (+15 min into bar)
+    const liveSec = SAMPLE_BAR.time + 900;
+    expect(formatClockWithWeekday(liveSec, 'America/New_York')).toBe('2024-01-02 (화) 09:45 ET');
+
     const html = renderToStaticMarkup(
       <TopBar
         symbols={SAMPLE_SYMBOLS}
         activeSymbol="^GSPC"
         timezone="America/New_York"
         currentBar={SAMPLE_BAR}
+        liveTimeSec={liveSec}
+        isPlaying={true}
         referenceClose={4700.0}
+        timeframe="4H"
         chartMode="candlestick"
         onSelectSymbol={() => {}}
+        onChangeTimeframe={() => {}}
         onChangeChartMode={() => {}}
         onOpenUpload={() => {}}
       />
     );
     expect(html).toContain('S&amp;P 500');
     expect(html).toContain('KOSPI');
-    expect(html).toContain('2024-01-02 09:30 ET');
+    expect(html).toContain('2024-01-02 (화) 09:45 ET');
     expect(html).toContain('4,750.50');
     expect(html).toContain('(+1.07%)');
     expect(html).toContain('price-display up');
     expect(html).toContain('실제 1h · Dukascopy');
+    expect(html).toContain('1H');
+    expect(html).toContain('4H');
+    expect(html).toContain('일');
+    expect(html).toContain('주');
     expect(html).toContain('캔들');
   });
 
@@ -488,19 +500,25 @@ describe('Trading terminal components SSR markup', () => {
     expect(html).toContain('42%');
   });
 
-  it('renders MainReplayChart overlay HUD, OverviewMinimap, UploadModal, and App shell', () => {
+  it('renders MainReplayChart overlay HUD with live clock and timeframe, OverviewMinimap, UploadModal, and App shell', () => {
     const chartHtml = renderToStaticMarkup(
       <MainReplayChart
         symbolName="S&P 500"
         minDate="1927-12-30"
+        timezone="America/New_York"
+        timeframe="1W"
         currentBar={SAMPLE_BAR}
+        liveTimeSec={SAMPLE_BAR.time + 1800}
+        isPlaying={true}
         chartMode="candlestick"
         loading={true}
       />
     );
     expect(chartHtml).toContain('main-chart-stage');
     expect(chartHtml).toContain('S&amp;P 500');
-    expect(chartHtml).toContain('1H 리플레이 (미래 숨김)');
+    expect(chartHtml).toContain('주봉');
+    expect(chartHtml).toContain('2024-01-02 (화) 10:00 ET');
+    expect(chartHtml).toContain('PLAYING');
     expect(chartHtml).toContain('1927-12-30');
     expect(chartHtml).toContain('전체 과거 보기');
     expect(chartHtml).toContain('현재 구간 확대');

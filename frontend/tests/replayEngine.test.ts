@@ -56,6 +56,11 @@ describe('ReplayEngine', () => {
       expect(b.low).toBeLessThanOrEqual(Math.min(b.open, b.close) + 1e-9);
       expect(b.high).toBeGreaterThanOrEqual(Math.max(b.open, b.close) - 1e-9);
     }
+    const snap = engine.getSnapshot();
+    expect(snap.liveBar).not.toBeNull();
+    expect(snap.liveTimeSec).not.toBeNull();
+    expect(snap.liveTimeSec!).toBeGreaterThan(snap.liveBar!.time);
+    expect(snap.liveTimeSec!).toBeLessThan(snap.liveBar!.time + 3600);
   });
 
   it('fires onRangeEnd once when reaching the last bar with hasMore=false', () => {

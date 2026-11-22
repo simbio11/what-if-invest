@@ -47,6 +47,7 @@ export class ReplayEngine {
   private replayStartIndex = 0;
   private currentIndex = 0; // next bar index to be revealed/closed
   private subProgress = 0;
+  private formingBar: ReplayBar | null = null;
   private speedHoursPerSec = 6;
   private status: ReplayStatus = 'idle';
   private hasMore = false;
@@ -68,6 +69,7 @@ export class ReplayEngine {
     this.replayStartIndex = firstReplay === -1 ? this.bars.length : firstReplay;
     this.currentIndex = this.replayStartIndex;
     this.subProgress = 0;
+    this.formingBar = null;
     this.hasMore = hasMore;
     this.prefetchRequested = false;
     this.prefetchFailed = false;
@@ -154,6 +156,7 @@ export class ReplayEngine {
   resetToStart(): void {
     this.currentIndex = this.replayStartIndex;
     this.subProgress = 0;
+    this.formingBar = null;
     if (this.prefetchFailed) {
       this.prefetchFailed = false;
       this.prefetchRequested = false;
@@ -166,6 +169,7 @@ export class ReplayEngine {
     if (this.currentIndex >= this.bars.length) return null;
     this.pause();
     this.subProgress = 0;
+    this.formingBar = null;
     const bar = this.bars[this.currentIndex];
     this.currentIndex += 1;
     this.hooks.onBarClose?.(bar, this.currentIndex - 1);
@@ -182,6 +186,7 @@ export class ReplayEngine {
     if (this.currentIndex <= this.replayStartIndex) return;
     this.pause();
     this.subProgress = 0;
+    this.formingBar = null;
     this.currentIndex -= 1;
     if (this.status === 'ended') {
       this.status = 'paused';
@@ -192,6 +197,7 @@ export class ReplayEngine {
   tick(deltaMs: number): void {
     if (this.status !== 'playing' || deltaMs <= 0) return;
     if (this.currentIndex >= this.bars.length) {
+      this.formingBar = null;
       this.handleBufferEdge();
       return;
     }
@@ -203,6 +209,7 @@ export class ReplayEngine {
       const closed = this.bars[this.currentIndex];
       this.currentIndex += 1;
       this.subProgress -= 1.0;
+      this.formingBar = null;
       this.hooks.onBarClose?.(closed, this.currentIndex - 1);
     }
 
@@ -210,13 +217,17 @@ export class ReplayEngine {
 
     if (this.currentIndex >= this.bars.length) {
       this.subProgress = 0;
+      this.formingBar = null;
       this.handleBufferEdge();
       return;
     }
 
     if (this.speedHoursPerSec <= SMOOTH_SPEED_LIMIT && this.subProgress > 0) {
       const forming = buildFormingBar(this.bars[this.currentIndex], this.subProgress);
+      this.formingBar = forming;
       this.hooks.onBarUpdate?.(forming, this.subProgress);
+    } else {
+      this.formingBar = null;
     }
     this.emitState();
   }
@@ -229,6 +240,13 @@ export class ReplayEngine {
     const activeIdx = Math.min(Math.max(0, this.currentIndex - 1), this.bars.length - 1);
     const replaySpan = Math.max(1, this.bars.length - this.replayStartIndex);
     const done = Math.max(0, this.currentIndex - this.replayStartIndex);
+    const closedBar = this.bars.length > 0 ? this.bars[activeIdx] : null;
+    const liveBar = this.formingBar ?? closedBar;
+    const liveTimeSec = this.formingBar
+      ? this.formingBar.time + Math.floor(Math.max(0, Math.min(0.999, this.subProgress)) * 3600)
+      : closedBar
+        ? closedBar.time
+        : null;
     return {
       status: this.status,
       speedHoursPerSec: this.speedHoursPerSec,
@@ -236,7 +254,9 @@ export class ReplayEngine {
       replayStartIndex: this.replayStartIndex,
       totalLoaded: this.bars.length,
       hasMore: this.hasMore,
-      currentBar: this.bars.length > 0 ? this.bars[activeIdx] : null,
+      currentBar: closedBar,
+      liveBar,
+      liveTimeSec,
       progressRatio: Math.min(1, done / replaySpan),
     };
   }
